@@ -10,7 +10,7 @@ Tweakers Weekblad - the most discussed articles on tweakers.net of the past week
 Flow:
   1. /nieuws/list/<yyyymmdd>, one page per day  -> all news with its full text and number of comments
      /reviews/ and /geek                        -> reviews, background stories and .Geek of the week
-  2. the TOP_N articles with the most comments
+  2. the TOP_N articles with the most comments, in sections based on the categories of Tweakers
   3. the page of each of those articles         -> comments with their moderation score (and the text of reviews/.Geek)
 .Plan/.Actie (partner content and give-aways) is left out: its comments are mostly entries for the prize.
 If the site refuses access (HTTP 403), the recipe does not try to get around that: without the day
@@ -32,7 +32,7 @@ from calibre.web.feeds.news import BasicNewsRecipe
 
 # ============================== CONFIG ==============================
 TOP_N = 25                      # number of articles
-FRONT_PAGE = 5                  # the first x of the ranking are the front page
+COVER_ITEMS = 5                 # headlines on the cover
 DAYS_BACK = 7
 TOP_COMMENTS = 5                # comments per article
 MIN_COMMENT_SCORE = 1           # moderation score: -1 (unwanted) ... +3 (spotlight)
@@ -48,6 +48,31 @@ IMAGE_JPEG_QUALITY = 60
 IMAGE_COLOR_BOOST = 1.15        # 1.0 = unchanged
 IMAGE_CONTRAST_BOOST = 1.05
 # ====================================================================
+
+REVIEWS, GEEK = 'Review & achtergrond', '.Geek'
+# Section -> categories of Tweakers itself, in lower case. An article often has several categories: the
+# first section of SECTION_PRIORITY that has one of them counts. A category that is not listed here is a
+# kind of product (Monitors, Laptops, Smarthome ...) and belongs to HARDWARE.
+HARDWARE = 'Hardware & gadgets'
+CATEGORIES = {
+    'Gaming': ['games', 'consoles', 'gaming', 'gameontwikkeling', 'game-accessoires', 'gamecontrollers',
+               'games en strategy guides', 'vr-brillen'],
+    'Beveiliging & privacy': ['beveiliging en antivirus', 'networking en security'],
+    'Politiek & recht': ['politiek en recht'],
+    'Internet & software': [
+        'internet', 'internettoegang', 'websites en community\'s', 'mobiele netwerken', 'telefoonabonnementen',
+        'vaste telefonie', 'netwerk en systeembeheer', 'software', 'software en netwerken', 'overige software',
+        'officesoftware en suites', 'serversoftware', 'besturingssystemen', 'mobiele besturingssystemen', 'browsers',
+        'software development', 'webdevelopment', 'development tools', 'programming', 'design en multimedia',
+        'design en graphics', 'systeem- en netwerkutility\'s'],
+    'Economie & bedrijven': ['bedrijfsnieuws', 'marktontwikkelingen', 'e-commerce', 'economie en maatschappij',
+                             'onderwijs en werkgelegenheid', 'it pro'],
+}
+WEAK = {'privacy': 'Beveiliging & privacy'}     # only if nothing else fits
+SECTION_PRIORITY = ['Gaming', 'Beveiliging & privacy', HARDWARE, 'Politiek & recht', 'Internet & software',
+                    'Economie & bedrijven']
+SECTIONS = ['Politiek & recht', 'Beveiliging & privacy', 'Internet & software', HARDWARE, 'Gaming',
+            'Economie & bedrijven', 'Overig nieuws', REVIEWS, GEEK]     # order in the paper
 
 SITE = 'https://tweakers.net'
 TZ = ZoneInfo('Europe/Amsterdam')
@@ -93,6 +118,24 @@ def parse_date(text, today):
     except ValueError:
         pass
     return None
+
+
+def categories(root):
+    '''Categories (tweakers.net/monitors/), without the brands, series and tags next to them'''
+    return [clean_ws(a.get_text()) for a in root.select('a.relatedSubject[href]')
+            if re.match(SITE + r'/[\w-]+/(?:nieuws/|reviews/|geek/)?$', a['href'])]
+
+
+def section_of(a):
+    if a['kind'] in (REVIEWS, GEEK):
+        return a['kind']
+    names = [x.lower() for x in a['categories']]
+    known = {name: section for section, group in CATEGORIES.items() for name in group}
+    found = {known.get(x, HARDWARE) for x in names if x not in WEAK}
+    for section in SECTION_PRIORITY:
+        if section in found:
+            return section
+    return next((WEAK[x] for x in names if x in WEAK), 'Overig nieuws')
 
 
 def article_body(root):
@@ -220,7 +263,7 @@ def listed_news(soup, today):
                     'count': number(count.group(1)) if count else 0,
                     'date': parse_date(meta_text, today), 'time': when.group(1) if when else '',
                     'author': ', '.join(clean_ws(a.get_text()) for a in meta.select('a[href*="/crew/"]')),
-                    'body': body})
+                    'categories': categories(block), 'body': body})
     return out
 
 
@@ -236,7 +279,8 @@ def listed_others(soup, kind, today):
             continue
         out.append({'kind': kind, 'title': re.sub(r'^\.Geek - ', '', clean_ws(title.get_text())), 'url': url,
                     'count': number(counter.get('aria-label') or counter.get_text()),
-                    'date': parse_date(date.get_text().split('|')[0], today), 'time': '', 'author': '', 'body': None})
+                    'date': parse_date(date.get_text().split('|')[0], today), 'time': '', 'author': '',
+                    'categories': [], 'body': None})
     return out
 
 
@@ -272,7 +316,7 @@ def article_html(a):
     line = [x for x in (a['author'], ('%s %s' % (nl_date(a['date']), a['time'])).strip()) if x]
     parts = ['<html><head><meta charset="utf-8"/><title>%s</title></head><body>' % escape(a['title']),
              '<p class="kicker"><b>Nr. %d</b> · %s · %d reacties</p>' % (
-                 a['rank'], escape(' / '.join([a['kind']] + a.get('subjects', [])[:2])), a['count']),
+                 a['rank'], escape(section_of(a)), a['count']),
              '<h1>%s</h1>' % escape(a['title']), '<p class="byline">%s</p>' % escape(' · '.join(line))]
     body = a['html']
     if a.get('image') and '<img' not in body:
@@ -393,7 +437,7 @@ class Tweakers(BasicNewsRecipe):
                 self.log.warn('No news of %s: %s' % (day, err))
         if len(failed) > 1:         # a ranking without these days would be wrong
             self.abort_recipe_processing('Tweakers: %d dagpagina\'s niet geladen / day pages failed' % len(failed))
-        for path, kind in (('/reviews/', 'Review & achtergrond'), ('/geek', '.Geek')):
+        for path, kind in (('/reviews/', REVIEWS), ('/geek', GEEK)):
             try:
                 arts += listed_others(self._soup(SITE + path), kind, today)
             except Exception as err:
@@ -408,7 +452,6 @@ class Tweakers(BasicNewsRecipe):
             try:
                 soup = self._soup(a['url'])
                 a['comments'] = top_comments(soup)
-                a['subjects'] = [clean_ws(x.get_text()) for x in soup.select('a.relatedSubject')]
                 details = article_details(soup)
                 a['image'] = details.get('image')
                 a['author'] = a['author'] or details.get('author') or ''
@@ -448,13 +491,10 @@ class Tweakers(BasicNewsRecipe):
                 break
         self._top = top
 
-        sections = [('Voorpagina', top[:FRONT_PAGE])]
-        for name, kind in (('Nieuws', 'Nieuws'), ('Reviews & achtergrond', 'Review & achtergrond'), ('.Geek', '.Geek')):
-            sections.append((name, [a for a in top[FRONT_PAGE:] if a['kind'] == kind]))
         index = []
-        for name, arts in sections:
+        for name in SECTIONS:
             feed = []
-            for a in arts:
+            for a in (x for x in top if section_of(x) == name):
                 self._pages[a['url']] = a
                 lead = BeautifulSoup(a['html'], 'html.parser').find('p')
                 feed.append({'title': a['title'], 'url': a['url'], 'description': clean_ws(lead.get_text()) if lead else '',
@@ -550,7 +590,7 @@ class Tweakers(BasicNewsRecipe):
         y = wrapped(self._top[0]['title'], y, font(74 if y > 300 else 110), lines=4)
         draw.text((margin, y + 8), '%d reacties' % self._top[0]['count'], font=small, fill=red)
         y += 75
-        for a in self._top[1:FRONT_PAGE]:
+        for a in self._top[1:COVER_ITEMS]:
             if y > SCREEN_H - 130:
                 break
             draw.line((margin, y, SCREEN_W - margin, y), fill='#bbbbbb', width=2)
