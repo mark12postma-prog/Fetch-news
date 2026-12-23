@@ -3,29 +3,50 @@
 __license__ = 'GPL v3'
 __copyright__ = '2026'
 '''
-Leeuwarder Courant (LC) - print edition via the Twipe webreader API (no login needed).
+Leeuwarder Courant (LC) - two editions in one recipe:
 
-Flow (mirrors what the webreader does):
-  1. OpenSession (anonymous)                       -> UserId + SessionId
-  2. getcontentpackagelist                         -> newest edition (latest PublicationDate)
-  3. RequestDownload + Confirm_Download            -> DownloadId
-  4. GetContentPackagePublications-<pkg>-V3.json   -> PublicationID of the main paper
-  5. GetDownloadCredentials                        -> signed CloudFront URL patterns (valid ~30 min)
-  6. GetPublicationContentItems / GetPublicationPages json from the CDN
-       -> all articles (title, intro, formatted body, captions, authors, images, page numbers)
-       -> page codes (VPG, IHN, ECO, SPO, REG, CUL ...) = the sections of the paper
-  7. every article is rendered to clean HTML locally (articles_are_obfuscated); photos are
-     downloaded, scaled for the Kobo Libra Colour and re-compressed.
+A. With an lc.nl subscription: the complete print edition, via the Twipe webreader API.
+   Credentials: the username/password of the recipe in calibre (ebook-convert --username/--password),
+   or else the environment variables LC_USERNAME and LC_PASSWORD.
+   Flow (mirrors what krant.lc.nl does):
+     1. krant.lc.nl/auth/login, Mediahuis login form   -> cookie with the subscriber token
+     2. getcontentpackagelist                          -> newest edition (latest PublicationDate)
+     3. OpenSession + ValidateSubscriptionToken        -> UserId, SessionId, SubscriptionID
+     4. RequestDownload + Confirm_Download             -> DownloadId
+     5. GetContentPackagePublications-<pkg>-V3.json    -> the main paper and its supplements
+     6. GetDownloadCredentials                         -> signed CloudFront URL patterns (~30 min)
+     7. GetPublicationContentItems / GetPublicationPages json from the CDN
+          -> all articles (title, intro, formatted body, captions, authors, images, page numbers)
+          -> page codes (VPG, IHN, ECO, SPO, REG, CUL ...) = the sections of the paper
+   If the login or the access fails, the recipe stops; it does not fall back on edition B.
+
+B. Without credentials: the RSS edition, made from the public feed of lc.nl (title, author, photo
+   and a short summary of the latest articles). The full text is added for free articles if the site
+   lets calibre open the article page; otherwise, and for subscriber articles, the summary remains.
+   After the first refusal (403 / Cloudflare) no more article pages are requested.
+
+In both editions every article is rendered to clean HTML locally (articles_are_obfuscated); photos
+are downloaded, scaled for the Kobo Libra Colour and re-compressed. The cover is the front page of
+the latest paper.
 '''
 
+import datetime
 import json
+import os
 import re
+import threading
 import time
 import uuid
-import datetime
-from collections import Counter, OrderedDict, defaultdict
+from collections import OrderedDict
+from email.utils import parsedate_to_datetime
 from html import escape
 from io import BytesIO
+from pathlib import Path
+from urllib.parse import quote, unquote, urlsplit
+from zoneinfo import ZoneInfo
+
+from lxml import etree
+from mechanize import Request
 
 from calibre.ptempfile import PersistentTemporaryFile
 from calibre.web.feeds.news import BasicNewsRecipe
@@ -40,20 +61,60 @@ API_BASE = 'https://mhu-lczui-api.prod.twipecloud.net'
 READER_BASE = 'https://mhu-lczui-webreader-production.twipemobile.com'
 TITLE_TOKEN = 'MHULCZUILC'
 API_KEY = 'mhu-lczui-tenant-identifier'
-APP_USER_ID = 10321462          # the id in the OpenSession url of the webreader
+WEBREADER_VERSION = '3.45.14'
+LOGIN_URL = 'https://krant.lc.nl/auth/login?returnTo=https%3A%2F%2Fkrant.lc.nl%2F'
+LOGIN_HOST = 'auth.mediahuis.com'       # the password is sent to this host only
+TOKEN_COOKIE = 'ciam_9ac72d0d-dadd-49ca-97a6-8dd1ceb0a6fc_acc_token'
+RSS_URL = 'https://www.lc.nl/api/rss/'      # the trailing slash is needed
+
+RSS_HOURS = 26                  # RSS edition: articles of the last x hours ...
+RSS_HOURS_MONDAY = 50           # ... and on Monday also those of Sunday (no Sunday paper)
+RSS_MIN_ITEMS = 10              # fewer articles than this: take the newest RSS_FALLBACK_ITEMS
+RSS_FALLBACK_ITEMS = 30
+PAGE_DELAY = 1.0                # seconds between two article pages
+PAGE_TIMEOUT = 15
+PAGE_MAX_ERRORS = 3             # stop requesting article pages after x errors in a row
 
 KEEP_PULLQUOTES = False         # pull quotes repeat text that is already in the article
 MIN_TEXT_CHARS = 0              # skip very short snippets (e.g. 40 to drop one-liners)
 
-# Image pattern is Image-<SIZE>-<ID>.jpg. The HAR contains no article-image request, so the
-# recipe probes these sizes (and ContentItemId / image reference as id) once and uses the first hit.
-IMAGE_SIZES = ['XLARGE', 'LARGE', 'MEDIUM', 'ORIGINAL', 'SMALL']
+# Print edition: image sizes in order of preference
+IMAGE_SIZES = ['XLARGE', 'MEDIUM']
 
 # Page code (part of ExternalPageReference of every page) -> section name
 SECTION_NAMES = {
     'VPG': 'Voorpagina', 'IHN': 'Nieuws', 'ECO': 'Economie', 'SPR': 'Sport', 'SPO': 'Sport',
     'POD': 'Opinie', 'STR': 'Streek', 'REG': 'Regio', 'CUL': 'Cultuur', 'RTV': 'Radio & TV',
     'UIT': 'Uit', 'SRV': 'Service', 'LCZGA': 'Advertenties', 'LCZFAMT': 'Familieberichten',
+}
+
+# RSS edition: path of the article on lc.nl -> section; the first match counts
+RSS_PATHS = [
+    (r'/regio/friesland/leeuwarden/', 'Leeuwarden'),
+    (r'/regio/friesland/[^/]+/[^/]+/', 'Uit de gemeenten'),     # /<gemeente>/<article>/<id>.html
+    (r'/regio/', 'Friesland'),
+    (r'/binnenland/', 'Binnenland'),
+    (r'/buitenland/', 'Buitenland'),
+    (r'/economie/', 'Economie'),
+    (r'/opinie/', 'Opinie'),
+    (r'/sport/', 'Sport'),
+    (r'/cultuur/', 'Cultuur & Media'),
+    (r'/(?:lifestyle|podcast)/', 'Leven'),
+    (r'/(?:nieuwsbladen|weekbladen)-friesland/', 'Uit de weekbladen'),
+]
+RSS_SECTIONS = ['Friesland', 'Leeuwarden', 'Uit de gemeenten', 'Binnenland', 'Buitenland', 'Economie',
+                'Opinie', 'Sport', 'Cultuur & Media', 'Leven', 'Uit de weekbladen', 'Overig']
+
+# StatusMessage of a refused RequestDownload
+REFUSALS = {
+    'E5': 'geen digitale toegang bij dit abonnement / no digital access',
+    'E6': 'onjuiste inloggegevens / wrong login',
+    'E7': 'onjuiste inloggegevens / wrong login',
+    'E11': 'maximale aantal keren geopend voor deze editie / maximum number of accesses for this edition',
+    'E24': 'onvoldoende rechten voor deze editie / insufficient rights for this edition',
+    'E25': 'te veel gelijktijdige gebruikers / too many simultaneous users',
+    'E26': 'inloggegevens konden niet worden gecontroleerd / credentials could not be verified',
+    'E29': 'niet ingelogd of geen toegang / not logged in or no access',
 }
 
 # Kobo Libra Colour (1264x1680): scale to the screen first, then extra compression
@@ -67,6 +128,15 @@ IMAGE_CONTRAST_BOOST = 1.05     # PIL ImageEnhance.Contrast factor (1.0 = unchan
 ALLOWED_TAGS = {'p', 'b', 'i', 'a', 'h4', 'div', 'span', 'table', 'tbody', 'tr', 'td',
                 'blockquote', 'br', 'sup', 'sub'}
 FLAGS = re.I | re.S
+TZ = ZoneInfo('Europe/Amsterdam')
+DAYS = ['maandag', 'dinsdag', 'woensdag', 'donderdag', 'vrijdag', 'zaterdag', 'zondag']
+MONTHS = ['januari', 'februari', 'maart', 'april', 'mei', 'juni', 'juli', 'augustus', 'september',
+          'oktober', 'november', 'december']
+# parts of an article page on lc.nl that do not belong to the text
+PAGE_JUNK_TAGS = ['script', 'style', 'noscript', 'template', 'nav', 'aside', 'figure', 'figcaption',
+                  'footer', 'form', 'button', 'iframe', 'svg']
+PAGE_JUNK_CLASS = re.compile(r'related|share|sharing|social|newsletter|nieuwsbrief|comment|promo|advert|'
+                             r'recommend|lees-?ook|read-?more|breadcrumb|paywall', re.I)
 
 
 def clean_ws(s):
@@ -238,26 +308,26 @@ def spread_images(blocks, figures):
     return out
 
 
-def build_article_html(art, image_url=None, keep_pullquotes=False):
-    '''image_url: callable(image dict) -> url, or None for a text-only article.'''
+def build_article_html(art, image_src, keep_pullquotes=False):
+    '''image_src: callable(image dict) -> src of the picture, or None to leave it out.'''
     figs = []
-    if image_url:
-        for im in art['images']:
-            url = image_url(im)
-            if not url:
-                continue
-            f = '<div class="photo"><img src="%s"/>' % escape(url, quote=True)
-            if im['caption']:
-                f += '<p class="caption">%s</p>' % escape(im['caption'])
-            figs.append(f + '</div>')
+    for im in art['images']:
+        src = image_src(im)
+        if not src:
+            continue
+        f = '<div class="photo"><img src="%s"/>' % escape(src, quote=True)
+        if im['caption']:
+            f += '<p class="caption">%s</p>' % escape(im['caption'])
+        figs.append(f + '</div>')
     parts = ['<html><head><meta charset="utf-8"/><title>%s</title></head><body>' % escape(art['title'])]
     if art['kicker']:
         parts.append('<p class="kicker">%s</p>' % escape(art['kicker']))
     parts.append('<h1>%s</h1>' % escape(art['title']))
     if art['subtitle']:
         parts.append('<h3 class="sub">%s</h3>' % escape(art['subtitle']))
-    if art['authors']:
-        parts.append('<p class="byline">%s</p>' % escape(', '.join(art['authors'])))
+    byline = ' \u00b7 '.join(x for x in (', '.join(art['authors']), art.get('when')) if x)
+    if byline:
+        parts.append('<p class="byline">%s</p>' % escape(byline))
     intro = tidy_fragment(art['intro'], keep_pullquotes)
     if intro:
         parts.append('<div class="intro">%s</div>' % ''.join(intro))
@@ -269,32 +339,179 @@ def build_article_html(art, image_url=None, keep_pullquotes=False):
     return '\n'.join(parts)
 
 
-def find_key(obj, names):
-    if isinstance(obj, dict):
-        for k, v in obj.items():
-            if k in names and v:
-                return v
-        for v in obj.values():
-            r = find_key(v, names)
-            if r:
-                return r
-    elif isinstance(obj, list):
-        for v in obj:
-            r = find_key(v, names)
-            if r:
-                return r
-    return None
-
-
 def latest_package(pkgs):
     ok = [p for p in pkgs if (p.get('Status') or 'OK') == 'OK'] or pkgs
     return max(ok, key=lambda p: (p.get('PublicationDate') or '', p.get('ContentPackageId') or 0))
 
 
+def image_urls(creds, im):
+    '''Signed urls of a photo in the print edition, preferred size first.'''
+    pat = ('png' in im['ctype'] and creds.get('ImagePngPattern')) or creds.get('ImagePattern')
+    if not pat or not im['id']:
+        return []
+    return [pat.replace('%SIZENAME%', size).replace('%IMAGE_ID%', str(im['id'])) for size in IMAGE_SIZES]
+
+
+def subscriber_token(cookie_value):
+    '''The SSO cookie is url-encoded JSON {"token": .., "hash": ..} or the bare token.
+    The webreader sends "<hash>|<token>" when there is a hash.'''
+    value = unquote(cookie_value or '')
+    try:
+        data = json.loads(value)
+    except ValueError:
+        return value
+    if isinstance(data, dict) and data.get('token'):
+        token = str(data['token'])
+        return '%s|%s' % (data['hash'], token) if data.get('hash') else token
+    return value
+
+
+def rss_section(url):
+    path = urlsplit(url).path
+    return next((name for pat, name in RSS_PATHS if re.match(pat, path)), 'Overig')
+
+
+def more_link(url, text):
+    return '<p class="more"><a href="%s">%s</a></p>' % (escape(url), text)
+
+
+def parse_rss(raw):
+    '''lc.nl feed -> list of article dicts as made by extract_articles(), newest first.'''
+    ns = {'dc': 'http://purl.org/dc/elements/1.1/', 'media': 'http://search.yahoo.com/mrss/'}
+    out = []
+    for item in etree.fromstring(raw, etree.XMLParser(resolve_entities=False, recover=True)).iter('item'):
+        def text(path):
+            return clean_ws(item.findtext(path, namespaces=ns))
+        url, title = text('link'), text('title')
+        if not url or not title:
+            continue
+        try:
+            when = parsedate_to_datetime(text('pubDate')).astimezone(TZ)
+        except (TypeError, ValueError):
+            continue
+        premium, kicker = text('premium').lower(), text('category')
+        if premium == 'true':
+            kicker = ' \u00b7 '.join(x for x in (kicker, 'voor abonnees') if x)
+        images = []
+        enclosure = item.find('enclosure')
+        src = clean_ws(enclosure.get('url')) if enclosure is not None else ''
+        if src:
+            urls = [src.replace('/BASE_SIXTEEN_NINE/', '/SIXTEEN_NINE_1200/'), src]
+            images = [{'urls': list(OrderedDict.fromkeys(urls)), 'caption': text('media:content/media:title')}]
+        lead = text('description')
+        body = '<p class="lead">%s</p>' % escape(lead) if lead else ''
+        body += more_link(url, 'Lees het volledige artikel op lc.nl')
+        out.append({'url': url, 'title': title, 'subtitle': '', 'kicker': kicker, 'intro': '', 'body': body,
+                    'authors': [a for a in map(clean_ws, text('dc:creator').split(',')) if a],
+                    'images': images, 'lead': lead, 'free': premium == 'false', 'date': when,
+                    'when': '%s %d %s, %s' % (DAYS[when.weekday()], when.day, MONTHS[when.month - 1],
+                                              when.strftime('%H:%M'))})
+    return sorted(out, key=lambda a: a['date'], reverse=True)
+
+
+def select_recent(arts, now):
+    hours = RSS_HOURS_MONDAY if now.weekday() == 0 else RSS_HOURS
+    recent = [a for a in arts if now.astimezone(datetime.timezone.utc) - a['date'] <= datetime.timedelta(hours=hours)]
+    return recent if len(recent) >= RSS_MIN_ITEMS else arts[:RSS_FALLBACK_ITEMS]
+
+
+def is_block_page(html):
+    return bool(re.search(r'<title>\s*(?:Attention Required|Just a moment)|_cf_chl_opt|/cdn-cgi/challenge-platform/h/',
+                          html, re.I))
+
+
+def html_blocks(root):
+    '''Paragraphs and subheads below root -> [(tag, plain text)]'''
+    for tag in root.find_all(True):
+        if tag.parent is None or tag.decomposed:
+            continue        # was inside a part that is already removed
+        names = ' '.join(tag.get('class') or []) + ' ' + (tag.get('id') or '')
+        if tag.name in PAGE_JUNK_TAGS or tag.name == 'article' or PAGE_JUNK_CLASS.search(names):
+            tag.decompose()
+    out = []
+    for tag in root.find_all(['p', 'h2', 'h3', 'h4', 'li']):
+        text = clean_ws(tag.get_text())
+        if text and not tag.find(['p', 'li']) and not re.match(r'lees ook\b', text, re.I):
+            out.append(('h4' if tag.name[0] == 'h' else 'p', text))
+    return out
+
+
+def json_ld_nodes(obj):
+    if isinstance(obj, list):
+        for v in obj:
+            yield from json_ld_nodes(v)
+    elif isinstance(obj, dict):
+        yield obj
+        for key in ('@graph', 'mainEntity', 'hasPart'):
+            yield from json_ld_nodes(obj.get(key))
+
+
+def page_blocks(html):
+    '''Article page of lc.nl -> [(tag, plain text)], or None if the page is for subscribers only.'''
+    # also catches the flag in malformed or nested JSON-LD
+    if re.search(r'"isAccessibleForFree"\s*:\s*"?(?:https?://schema\.org/)?false', html, re.I):
+        return None
+    soup = BeautifulSoup(html, 'html.parser')
+    blocks = []
+    for script in soup.find_all('script', type='application/ld+json'):
+        try:
+            nodes = list(json_ld_nodes(json.loads(script.string or '', strict=False)))
+        except ValueError:
+            continue
+        for node in nodes:
+            free = str(node.get('isAccessibleForFree', '')).strip().lower()
+            if free.rsplit('/', 1)[-1] == 'false':
+                return None
+            body = node.get('articleBody')
+            if 'Article' not in str(node.get('@type')) or not isinstance(body, str):
+                continue
+            if re.search(r'<p\b', body, re.I):
+                found = html_blocks(BeautifulSoup('<div>%s</div>' % body, 'html.parser'))
+            else:
+                lines = [clean_ws(BeautifulSoup(x, 'html.parser').get_text()) for x in body.splitlines()]
+                found = [('p', x) for x in lines if x]
+            blocks = max(blocks, found, key=blocks_len)
+    if len(blocks) < 2:         # nothing, or a text without paragraphs: look at the visible article
+        visible = max((html_blocks(a) for a in reversed(soup.find_all('article'))), key=blocks_len, default=[])
+        if blocks_len(visible) >= 0.8 * blocks_len(blocks):
+            blocks = visible
+    return blocks
+
+
+def blocks_len(blocks):
+    return sum(len(text) for _, text in blocks)
+
+
+def add_full_text(art, blocks):
+    '''RSS article + text of its page -> article with the full text, or None if there is no more than the lead.'''
+    def norm(s):
+        return re.sub(r'\W+', '', s).lower()
+    lead, title = norm(art['lead']), norm(art['title'])
+    blocks = [b for b in blocks or [] if norm(b[1]) not in ('', lead, title)]
+    if not blocks:
+        return None
+    # text that starts with the lead: no separate lead
+    repeated = bool(lead) and norm(blocks[0][1]).startswith(lead)
+    extra = blocks_len(blocks) - (len(art['lead']) if repeated else 0)
+    if extra < max(200, len(art['lead'])):
+        return None
+    intro = '<p>%s</p>' % escape(art['lead']) if art['lead'] and not repeated else ''
+    body = ''.join('<%s>%s</%s>' % (tag, escape(text), tag) for tag, text in blocks)
+    return dict(art, intro=intro, body=body + more_link(art['url'], 'Lees op lc.nl'))
+
+
+def why(err):
+    '''Error for the log without urls (these can contain tokens).'''
+    code = getattr(err, 'code', None)
+    return 'HTTP %s' % code if code else type(err).__name__
+
+
 class LeeuwarderCourant(BasicNewsRecipe):
     title = 'Leeuwarder Courant'
     __author__ = 'LC / Twipe webreader'
-    description = 'Leeuwarder Courant - complete krant van vandaag (Twipe webreader)'
+    description = ('Leeuwarder Courant - met abonnement de complete krant van vandaag, zonder inloggegevens '
+                   'de RSS-editie: volledige tekst waar lc.nl dat toelaat, anders samenvattingen')
+    needs_subscription = 'optional'
     language = 'nl'
     publication_type = 'newspaper'
     encoding = 'utf-8'
@@ -304,20 +521,22 @@ class LeeuwarderCourant(BasicNewsRecipe):
     remove_javascript = True
     auto_cleanup = False
     use_embedded_content = False
-    # we scale/compress ourselves in preprocess_image
+    # we scale/compress ourselves in fit_image
     compress_news_images = False
     scale_news_images_to_device = False
     timeout = 60
+    max_articles_per_feed = 1000
 
     # Book metadata, written into the finished EPUB. The index is the issue date as YYYYMMDD
-    # so the issues sort chronologically; get_cover_url() replaces today's date with the
+    # so the issues sort chronologically; _set_edition() replaces today's date with the
     # date of the issue itself (there is no Sunday paper). Change series_name to taste.
     series_name = 'Leeuwarder Courant'
     conversion_options = {
+        'authors': 'Leeuwarder Courant',
+        'publisher': 'Leeuwarder Courant',
         'series': series_name,
         'series_index': float(datetime.date.today().strftime('%Y%m%d')),
     }
-
 
     extra_css = '''
         h1 { font-size: 1.4em; margin: 0 0 0.3em 0; }
@@ -334,138 +553,293 @@ class LeeuwarderCourant(BasicNewsRecipe):
         blockquote { font-style: italic; margin: 0.8em 1.5em; }
         table.score { margin: 0.8em 0; border-collapse: collapse; }
         table.score td { padding: 0.1em 0.8em 0.1em 0; }
+        .article_date { display: block; font-size: 0.7em; font-family: serif; }
+        .calibre_navbar p { display: none; }
+        p.lead { margin: 0.3em 0 0.9em 0; }
+        p.more { font-size: 0.9em; margin: 0.9em 0 0 0; }
         span.credit { font-size: 0.8em; font-style: italic; }
     '''
 
     # ------------------------------------------------------------------
+    def parse_index(self):
+        self._br = self.get_browser()       # one browser, so one cookie jar
+        self._pages = {}
+        username = getattr(self, 'username', None) or os.environ.get('LC_USERNAME')
+        password = getattr(self, 'password', None) or os.environ.get('LC_PASSWORD')
+        if username and password:
+            return self._print_index(username, password)
+        if username or password:
+            self.abort_recipe_processing('LC: gebruikersnaam of wachtwoord ontbreekt / username or password is missing')
+        return self._rss_index()
+
+    def _set_edition(self, date):
+        self._edition_date = date
+        # literal text; no characters that are invalid in a file name
+        self.timefmt = ' [%s %d %s %d]' % (DAYS[date.weekday()][:2], date.day, MONTHS[date.month - 1][:3], date.year)
+        # calibre reads the conversion options after the download
+        self.conversion_options = dict(self.conversion_options, series_index=float(date.strftime('%Y%m%d')))
+
+    def publication_date(self):
+        d = self._edition_date
+        return datetime.datetime(d.year, d.month, d.day, 12, tzinfo=datetime.timezone.utc)
+
+    # ------------------------- Twipe API ------------------------------
     def _api(self, url, payload=None):
-        br = self.get_browser()
-        br.addheaders += [('x-api-key', API_KEY), ('Accept', 'application/json'),
-                          ('Origin', READER_BASE), ('Referer', READER_BASE + '/')]
+        headers = {'x-api-key': API_KEY, 'Accept': 'application/json',
+                   'Origin': READER_BASE, 'Referer': READER_BASE + '/'}
         data = None
         if payload is not None:
-            br.addheaders += [('Content-Type', 'application/json')]
+            headers['Content-Type'] = 'application/json'
             data = json.dumps(payload).encode('utf-8')
-        raw = br.open_novisit(url, data=data, timeout=self.timeout).read()
+        raw = self._br.open_novisit(Request(url, data=data, headers=headers), timeout=self.timeout).read()
         return json.loads(raw.decode('utf-8-sig')) if raw.strip() else {}
 
-    def _pick_image_format(self, creds, arts):
-        '''Probe Image-<SIZE>-<ID> once with a real photo; returns a callable image dict -> url.'''
-        sample = next((im for a in arts for im in a['images'] if im['id']), None)
-        if not sample:
-            return None
-
-        def make(size, kind):
-            def url_for(im):
-                pat = creds.get('ImagePngPattern') if 'png' in im['ctype'] and creds.get('ImagePngPattern') \
-                    else creds.get('ImagePattern')
-                ident = im['id'] if kind == 'id' else im['ref']
-                if not pat or not ident:
-                    return None
-                return pat.replace('%SIZENAME%', size).replace('%IMAGE_ID%', str(ident))
-            return url_for
-
-        br = self.get_browser()
-        for size in IMAGE_SIZES:
-            for kind in ('id', 'ref'):
-                fn = make(size, kind)
-                try:
-                    head = br.open_novisit(fn(sample), timeout=30).read(512)
-                except Exception:
-                    continue
-                if head[:2] == b'\xff\xd8' or head[:4] == b'\x89PNG':
-                    self.log('Images: Image-%s-<%s>' % (size, kind))
-                    return fn
-        self.log.warn('No working image url found; building a text-only paper')
-        return None
-
-    def parse_index(self):
-        sess = self._api('%s/Session/SessionService.svc/json/OpenSession/webApp/%s/%s/1.0.0/1.0.0' % (
-            API_BASE, APP_USER_ID, uuid.uuid4()))['SessionInfo']
-        user_id, session_id = sess['UserId'], sess['SessionId']
-
+    def _latest_package(self):
         pkgs = self._api('%s/Data/DataService.svc/getcontentpackagelist/%s/0/30' % (API_BASE, TITLE_TOKEN))
         if isinstance(pkgs, dict):
             pkgs = next((v for v in pkgs.values() if isinstance(v, list)), [])
         pkg = latest_package(pkgs)
-        pkg_id = pkg['ContentPackageId']
-        date = (pkg.get('PublicationDate') or '')[:10]
-        self.log('Edition %s (%s), package %s' % (date, pkg.get('ContentPackageFormat'), pkg_id))
+        if pkg.get('ThumbnailId'):
+            self.cover_url = '%s/data/%s/covers/Preview-MEDIUM-%s.jpg' % (
+                READER_BASE, pkg['ContentPackageId'], pkg['ThumbnailId'])
+        return pkg
 
-        dl = self._api('%s/Session/SessionService.svc/json/RequestDownload/%s/%s/0/%s/0/unknown' % (
-            API_BASE, user_id, session_id, pkg_id))
-        dl_id = dl['DownloadID']
+    # ----------------------- A. print edition -------------------------
+    def _login(self, username, password):
+        '''Submits the login form exactly once (no retry: accounts can get locked).'''
+        step = 'inlogpagina niet geladen / login page not loaded'
+        problem = ''
         try:
-            self._api(API_BASE + '/Session/SessionService.svc/json/Confirm_Download', {
-                'UserId': user_id, 'SessionId': session_id, 'Version': '3.45.6',
-                'DownloadPublicationStatusHistory': {
-                    'PublicationId': pkg_id, 'PublicationQuality': 'Full',
-                    'RequestedPublicationTitleFormat': 'Newspaper', 'StatusInfo': '',
-                    'StatusTime': time.strftime('%Y-%m-%dT%H:%M:%S+0000', time.gmtime())},
-                'DownloadId': dl_id, 'Device': 'WebApp', 'DownloadStatus': 'Requested'})
-        except Exception as err:
-            self.log.warn('Confirm_Download failed (ignored): %s' % err)
+            self._br.open(LOGIN_URL, timeout=self.timeout)
+            self._br.select_form(nr=0)
+            self._br['loginId'] = username
+            self._br['password'] = password
+            step = 'inloggen mislukt / login failed'
+            request = self._br.click()
+            target = urlsplit(request.get_full_url())
+            if target.scheme != 'https' or target.hostname != LOGIN_HOST:
+                raise ValueError('unexpected login host')
+            self._br.open(request, timeout=self.timeout)
+        except Exception as err:    # the cookie can be there even if the last redirect fails
+            problem = '%s (%s)' % (step, why(err))
+        token = next((c.value for c in self._br.cookiejar if c.name == TOKEN_COOKIE and c.value), None)
+        if not token:
+            self.abort_recipe_processing('LC: ' + (problem or (
+                'inloggen mislukt: controleer gebruikersnaam en wachtwoord, of log eerst in op krant.lc.nl om te '
+                'zien of er een extra stap nodig is / login failed: check the credentials, or log in on '
+                'krant.lc.nl first to see if an extra step is needed')))
+        return subscriber_token(token)
 
+    def _open_download(self, token, pkg_id):
+        '''Returns user id, session id and download id; stops when the subscription gives no access.'''
+        service = API_BASE + '/Session/SessionService.svc/json/'
+        sess = self._api('%sOpenSession/webApp/0/%s/1.0.0/1.0.0' % (service, uuid.uuid4()))['SessionInfo']
+        user_id, session_id = sess['UserId'], sess['SessionId']
+        try:
+            sub = self._api('%sValidateSubscriptionToken?UserID=%s&SessionID=%s&subscriptionToken=%s'
+                            '&downloadToken=%s&subscriptionType=TWIPE-DEMO' % (
+                                service, user_id, session_id, quote(token, safe=''), TITLE_TOKEN))
+            problem = '' if str(sub.get('Status')).lower() == 'success' else 'geweigerd / refused'
+        except Exception as err:
+            problem = why(err)
+        if problem:
+            self.abort_recipe_processing(
+                'LC: abonnement niet bevestigd / subscription not validated (%s)' % problem)
+        try:
+            sub_id = max(0, int(sub.get('SubscriptionID') or 0))
+        except ValueError:
+            sub_id = 0
+
+        dl = self._api('%sRequestDownload/%s/%s/%s/%s/0/%s' % (
+            service, user_id, session_id, sub_id, pkg_id, 'Subscription' if sub_id else 'unknown'))
+        message, status = str(dl.get('StatusMessage') or ''), str(dl.get('DownloadStatus') or '')
+        if message.lower() != 'ok' or status.lower() in ('', 'refused'):
+            self.abort_recipe_processing('LC: geen toegang tot de krant / no access to the paper: %s (%s)' % (
+                REFUSALS.get(message.upper(), 'storing bij de krantendienst / service error'),
+                message[:40] or 'geen code / no code'))
+        try:
+            self._api(service + 'Confirm_Download', {
+                'UserId': user_id, 'SessionId': session_id, 'Version': WEBREADER_VERSION,
+                'DownloadId': dl['DownloadID'], 'Device': 'WebApp', 'DownloadStatus': dl['DownloadStatus']})
+        except Exception as err:
+            self.log.warn('Confirm_Download failed (ignored): %s' % why(err))
+        return user_id, session_id, dl['DownloadID']
+
+    def _publication(self, creds, pub):
+        '''One publication (main paper or supplement) -> its articles and page codes.'''
+        pub_id = pub['PublicationID']
+        json_url = lambda name: creds['JsonPattern'].replace('%JSON_NAME%', '%s-%s' % (name, pub_id))  # noqa
+        arts = extract_articles(self._api(json_url('GetPublicationContentItems')))
+        for a in arts:
+            a['url'] = 'https://krant.lc.nl/?artikel=%s-%s' % (pub_id, a['cid'])     # only has to be unique
+            for im in a['images']:
+                im['urls'] = image_urls(creds, im)
+        try:
+            codes = page_codes(self._api(json_url('GetPublicationPages')))
+        except Exception as err:
+            self.log.warn('No page list, sections from links only: %s' % why(err))
+            codes = {}
+        return arts, codes
+
+    def _print_index(self, username, password):
+        token = self._login(username, password)
+        pkg = self._latest_package()
+        pkg_id, date = pkg['ContentPackageId'], pkg['PublicationDate'][:10]
+        self.log('Edition %s (%s), package %s' % (date, pkg.get('ContentPackageFormat'), pkg_id))
+        self._set_edition(datetime.date(*map(int, date.split('-'))))
+        self.description = 'Leeuwarder Courant - de complete krant van %s' % date
+
+        user_id, session_id, dl_id = self._open_download(token, pkg_id)
         pubs = self._api('%s/data/%s/data/GetContentPackagePublications-%s-V3.json?t=%d' % (
             READER_BASE, pkg_id, pkg_id, int(time.time() * 1000)))['ContentPackagePublication']
-        pub = next((p for p in pubs if p.get('PublicationType') == 'Main'), pubs[0])
-        pub_id = pub['PublicationID']
-
+        main = next((p for p in pubs if p.get('PublicationType') == 'Main'), pubs[0])
         creds = self._api('%s/GetDownloadCredentials/%s/%s/%s' % (API_BASE, user_id, session_id, dl_id))
-        json_url = lambda name: creds['JsonPattern'].replace('%JSON_NAME%', name)  # noqa
-        data = self._api(json_url('GetPublicationContentItems-%s' % pub_id))
-        try:
-            codes = page_codes(self._api(json_url('GetPublicationPages-%s' % pub_id)))
-        except Exception as err:
-            self.log.warn('No page list, sections from links only: %s' % err)
-            codes = {}
 
-        arts = extract_articles(data)
+        arts, codes = self._publication(creds, main)
         if not arts:
-            self.abort_recipe_processing('No articles found in the edition.')
+            self.abort_recipe_processing('LC: geen artikelen gevonden / no articles found in the edition')
         self.log('%d articles on %d pages' % (len(arts), len(codes)))
-        self._image_url = self._pick_image_format(creds, arts)
-        if pkg.get('ThumbnailId'):
-            self.cover_url = '%s/data/%s/covers/Preview-MEDIUM-%s.jpg' % (READER_BASE, pkg_id, pkg['ThumbnailId'])
+        sections = list(group_sections(arts, codes).items())
+        for pub in pubs:
+            if pub is main or pub.get('PublicationType') != 'Supplement':
+                continue
+            name = clean_ws(pub.get('PublicationName')) or 'Bijlage'
+            try:
+                arts = self._publication(creds, pub)[0]
+            except Exception as err:
+                self.log.warn('Supplement %s skipped: %s' % (name, why(err)))
+                continue
+            self.log('Supplement %s: %d articles' % (name, len(arts)))
+            if arts:
+                sections.append((name, sorted(arts, key=lambda a: (a['page'], a['order']))))
 
-        self._pages = {}
         index = []
-        for sec, items in group_sections(arts, codes).items():
+        for name, items in sections:
             feed = []
             for a in items:
-                url = 'https://www.lc.nl/epaper/%s' % a['cid']
-                self._pages[url] = a
-                desc = 'Pagina %s' % a['page']
-                if a['authors']:
-                    desc += ' - ' + ', '.join(a['authors'])
-                feed.append({'title': a['title'], 'url': url, 'description': desc, 'date': date})
-            index.append((sec, feed))
+                desc = ' - '.join(x for x in ('Pagina %s' % a['page'], ', '.join(a['authors'])) if x)
+                feed.append({'title': a['title'], 'url': a['url'], 'description': desc, 'date': ''})
+                self._pages[a['url']] = a
+            index.append((name, feed))
         return index
 
+    # ------------------------ B. RSS edition --------------------------
+    def _rss_index(self):
+        self.log('No credentials: building the RSS edition (full text where lc.nl allows it, otherwise summaries)')
+        now = datetime.datetime.now(TZ)
+        self._set_edition(now.date())
+        self.description = ('Leeuwarder Courant - RSS-editie van %d %s %d met de nieuwste artikelen op lc.nl: '
+                            'volledige tekst waar de site dat toelaat, anders samenvattingen. Dit is niet de '
+                            'volledige krant.' % (now.day, MONTHS[now.month - 1], now.year))
+        arts = parse_rss(self._br.open_novisit(RSS_URL, timeout=self.timeout).read())
+        if not arts:
+            self.abort_recipe_processing('LC: geen artikelen in de RSS-feed / no articles in the RSS feed')
+        recent = select_recent(arts, now)
+        self.log('RSS edition: %d of the %d articles in the feed' % (len(recent), len(arts)))
+        try:
+            self._latest_package()          # front page of the paper as cover
+        except Exception as err:
+            self.log.warn('No front page for the cover: %s' % why(err))
+
+        self._page_lock = threading.Lock()  # one article page at a time
+        self._page_errors = 0
+        self._pages_blocked = False
+        index = OrderedDict((name, []) for name in RSS_SECTIONS)
+        for a in recent:
+            if a['url'] in self._pages:
+                continue
+            self._pages[a['url']] = a
+            index[rss_section(a['url'])].append({
+                'title': a['title'], 'url': a['url'], 'description': a['lead'], 'date': a['when']})
+        return [(name, feed) for name, feed in index.items() if feed]
+
+    def _full_text(self, art):
+        '''The article with the text of its page on lc.nl, or as it was if that is not possible.'''
+        if not art['free'] or urlsplit(art['url']).hostname != 'www.lc.nl':
+            return art
+        with self._page_lock:
+            if self._pages_blocked:
+                return art
+            time.sleep(PAGE_DELAY)
+            blocked = ''
+            try:
+                res = self.clone_browser(self._br).open_novisit(art['url'], timeout=PAGE_TIMEOUT)
+                html = res.read().decode('utf-8', 'replace')
+                if is_block_page(html):
+                    blocked = 'Cloudflare'
+                elif urlsplit(res.geturl()).hostname != 'www.lc.nl':
+                    blocked = 'redirect'        # sent to a login or consent page
+                self._page_errors = 0
+            except Exception as err:
+                html = ''
+                self._page_errors += 1
+                if getattr(err, 'code', None) in (401, 403, 429, 503) or self._page_errors >= PAGE_MAX_ERRORS:
+                    blocked = why(err)
+            if blocked:
+                self._pages_blocked = True
+                self.log.warn('lc.nl does not give access to the article pages (%s); '
+                              'the other articles remain summaries' % blocked)
+                return art
+        try:
+            blocks = page_blocks(html)
+            full = add_full_text(art, blocks)
+            if not full:
+                reason = 'page is for subscribers only' if blocks is None else \
+                    'only %d characters of text found on the page' % blocks_len(blocks)
+        except Exception as err:
+            self.log.warn('Article page not understood: %s' % why(err))
+            full, reason = None, 'error'
+        self.log('%s: %s' % ('Full text' if full else 'Summary only (%s)' % reason, art['title']))
+        return full or art
+
+    # --------------------------- articles -----------------------------
+    def _image_src(self, im):
+        '''Downloads and scales a photo; returns the file url of the result.'''
+        problem = 'no url'
+        for url in im['urls']:
+            try:
+                data = self.fit_image(self.clone_browser(self._br).open_novisit(url, timeout=30).read())
+            except Exception as err:
+                problem = why(err)
+                continue
+            pt = PersistentTemporaryFile('_lc.jpg')
+            pt.write(data)
+            pt.close()
+            return Path(pt.name).as_uri()
+        self.log.warn('Photo skipped: %s' % problem)
+        return None
+
     def get_obfuscated_article(self, url):
-        html = build_article_html(self._pages[url], self._image_url, KEEP_PULLQUOTES)
+        art = self._pages[url]
+        if 'free' in art:       # RSS edition
+            art = self._full_text(art)
+        html = build_article_html(art, self._image_src, KEEP_PULLQUOTES)
         pt = PersistentTemporaryFile('_lc.html')
         pt.write(html.encode('utf-8'))
         pt.close()
         return pt.name
 
-    def preprocess_image(self, img_data, image_url):
-        try:
-            from PIL import Image, ImageEnhance
-            im = Image.open(BytesIO(img_data))
-            im = im.convert('RGB')
-            w, h = im.size
-            f = min(1.0, SCREEN_W / float(w), SCREEN_H / float(h)) * IMAGE_EXTRA_SCALE
-            if f < 1.0:
-                im = im.resize((max(1, int(w * f)), max(1, int(h * f))), Image.LANCZOS)
-            # colour/contrast boost for the e-ink colour screen (after resizing = cheaper)
-            if im.mode == 'RGB':
-                if IMAGE_COLOR_BOOST != 1.0:
-                    im = ImageEnhance.Color(im).enhance(IMAGE_COLOR_BOOST)
-                if IMAGE_CONTRAST_BOOST != 1.0:
-                    im = ImageEnhance.Contrast(im).enhance(IMAGE_CONTRAST_BOOST)
-            buf = BytesIO()
-            im.save(buf, 'JPEG', quality=IMAGE_JPEG_QUALITY, optimize=True)
-            return buf.getvalue()
-        except Exception:
-            return img_data
+    def populate_article_metadata(self, article, soup, first):
+        # calibre turns the link of an article to its own page into a (wrong) local path
+        for a in soup.select('p.more a'):
+            a['href'] = article.url
+
+    def fit_image(self, img_data):
+        from PIL import Image, ImageEnhance
+        im = Image.open(BytesIO(img_data))
+        if im.mode in ('RGBA', 'LA', 'P'):      # transparent parts become white, not black
+            im = im.convert('RGBA')
+            im = Image.alpha_composite(Image.new('RGBA', im.size, 'white'), im)
+        im = im.convert('RGB')
+        w, h = im.size
+        f = min(1.0, SCREEN_W / float(w), SCREEN_H / float(h)) * IMAGE_EXTRA_SCALE
+        if f < 1.0:
+            im = im.resize((max(1, int(w * f)), max(1, int(h * f))), Image.LANCZOS)
+        # colour/contrast boost for the e-ink colour screen (after resizing = cheaper)
+        if IMAGE_COLOR_BOOST != 1.0:
+            im = ImageEnhance.Color(im).enhance(IMAGE_COLOR_BOOST)
+        if IMAGE_CONTRAST_BOOST != 1.0:
+            im = ImageEnhance.Contrast(im).enhance(IMAGE_CONTRAST_BOOST)
+        buf = BytesIO()
+        im.save(buf, 'JPEG', quality=IMAGE_JPEG_QUALITY, optimize=True)
+        return buf.getvalue()
