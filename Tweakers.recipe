@@ -1,0 +1,561 @@
+#!/usr/bin/env python
+# vim:fileencoding=utf-8
+# run-days: 6
+# (read by the workflow: scheduled runs build this recipe on these weekdays only, 1 = Monday ... 7 = Sunday)
+__license__ = 'GPL v3'
+__copyright__ = '2026'
+'''
+Tweakers Weekblad - the most discussed articles on tweakers.net of the past week, with the best reader comments.
+
+Flow:
+  1. /nieuws/list/<yyyymmdd>, one page per day  -> all news with its full text and number of comments
+     /reviews/ and /geek                        -> reviews, background stories and .Geek of the week
+  2. the TOP_N articles with the most comments
+  3. the page of each of those articles         -> comments with their moderation score (and the text of reviews/.Geek)
+.Plan/.Actie (partner content and give-aways) is left out: its comments are mostly entries for the prize.
+If the site refuses access (HTTP 403), the recipe does not try to get around that: without the day
+pages it stops, without the article pages the news is published without comments.
+'''
+
+import datetime
+import json
+import re
+import threading
+import time
+from html import escape
+from io import BytesIO
+from zoneinfo import ZoneInfo
+
+from calibre.ebooks.BeautifulSoup import BeautifulSoup
+from calibre.ptempfile import PersistentTemporaryFile
+from calibre.web.feeds.news import BasicNewsRecipe
+
+# ============================== CONFIG ==============================
+TOP_N = 25                      # number of articles
+FRONT_PAGE = 5                  # the first x of the ranking are the front page
+DAYS_BACK = 7
+TOP_COMMENTS = 5                # comments per article
+MIN_COMMENT_SCORE = 1           # moderation score: -1 (unwanted) ... +3 (spotlight)
+MAX_COMMENT_CHARS = 1500        # longer comments are cut off after a paragraph
+MAX_IMAGES = 25                 # per article
+PAGE_DELAY = 4.0                # seconds between two pages; faster gives HTTP 429 (too many requests)
+RETRY_WAIT = 60                 # after a 429: wait as long as the site asks, or else x seconds ...
+MAX_RETRIES = 2                 # ... at most x times per page
+
+# Kobo Libra Colour (1264x1680)
+SCREEN_W, SCREEN_H = 1264, 1680
+IMAGE_JPEG_QUALITY = 60
+IMAGE_COLOR_BOOST = 1.15        # 1.0 = unchanged
+IMAGE_CONTRAST_BOOST = 1.05
+# ====================================================================
+
+SITE = 'https://tweakers.net'
+TZ = ZoneInfo('Europe/Amsterdam')
+DAYS = ['maandag', 'dinsdag', 'woensdag', 'donderdag', 'vrijdag', 'zaterdag', 'zondag']
+MONTHS = ['januari', 'februari', 'maart', 'april', 'mei', 'juni', 'juli', 'augustus', 'september',
+          'oktober', 'november', 'december']
+KEEP_TAGS = {'p', 'h2', 'h3', 'h4', 'ul', 'ol', 'li', 'table', 'thead', 'tbody', 'tr', 'td', 'th', 'blockquote',
+             'figure', 'figcaption', 'img', 'a', 'b', 'strong', 'i', 'em', 'sub', 'sup', 'br', 'pre', 'code', 'div'}
+
+
+def clean_ws(s):
+    return re.sub(r'\s+', ' ', s or '').strip()
+
+
+def number(s):
+    m = re.search(r'\d+', (s or '').replace('.', ''))
+    return int(m.group()) if m else 0
+
+
+def nl_date(d):
+    return '%s %d %s' % (DAYS[d.weekday()], d.day, MONTHS[d.month - 1])
+
+
+def parse_date(text, today):
+    '''"22 december 2026 09:52", "19 dec 2026", "11-12", "gisteren", "3 dagen geleden" -> date or None'''
+    text = clean_ws(text).lower()
+    if 'vandaag' in text or re.match(r'\d+:\d\d', text):
+        return today
+    if 'gisteren' in text:
+        return today - datetime.timedelta(days=1)
+    m = re.search(r'(\d+) dag(?:en)? geleden', text)
+    if m:
+        return today - datetime.timedelta(days=int(m.group(1)))
+    try:
+        m = re.search(r'(\d{1,2}) ([a-z]{3})[a-z]* (\d{4})', text)
+        if m:
+            month = [x[:3] for x in MONTHS].index(m.group(2).replace('mrt', 'maa')) + 1
+            return datetime.date(int(m.group(3)), month, int(m.group(1)))
+        m = re.match(r'(\d{1,2})-(\d{1,2})(?:-(\d{4}))?$', text)
+        if m:
+            d = datetime.date(int(m.group(3) or today.year), int(m.group(2)), int(m.group(1)))
+            return d.replace(year=d.year - 1) if d > today else d
+    except ValueError:
+        pass
+    return None
+
+
+def article_body(root):
+    '''div.article of the site -> clean html'''
+    for tag in root.select('script, style, noscript, svg, twk-icon, .in-article, .relatedContent'):
+        tag.decompose()
+    for tag in root.select('iframe, video, .video-container'):
+        if tag.parent is not None:
+            tag.replace_with(BeautifulSoup('<p class="note">[Video: zie het artikel op tweakers.net]</p>', 'html.parser').p)
+    for n, img in enumerate(root.find_all('img')):
+        link = img.find_parent('a')
+        src = img.get('src') or ''
+        if link is not None and re.search(r'\.(?:jpe?g|png|webp)(?:\?|$)', link.get('href') or '', re.I):
+            src = link['href']          # the large version
+        if n >= MAX_IMAGES or not src.startswith('http'):
+            img.decompose()
+            continue
+        img.attrs = {'src': src, 'alt': img.get('alt') or ''}
+        if link is not None:
+            link.unwrap()
+    for tag in root.find_all(True):
+        if tag.name not in KEEP_TAGS:
+            tag.unwrap()
+            continue
+        css = tag.get('class') or []
+        keep = {k: tag[k] for k in ('src', 'alt', 'colspan', 'rowspan') if tag.get(k)}
+        if tag.name == 'a' and (tag.get('href') or '').startswith('http'):
+            keep['href'] = tag['href']
+        for name in ('lead', 'infoBox', 'note'):
+            if name in css:
+                keep['class'] = name
+        if tag.name in ('figure', 'p') and tag.find('img') is not None:
+            keep['class'] = 'photo'
+        tag.attrs = keep
+    for tag in reversed(root.find_all(['p', 'div', 'h2', 'h3', 'a', 'figure', 'li'])):
+        if not tag.get_text(strip=True) and tag.find('img') is None:
+            tag.decompose()
+    return root.decode_contents().strip()
+
+
+def comment_html(content):
+    '''div.reactieContent -> list of html paragraphs, cut off at MAX_COMMENT_CHARS'''
+    for tag in content.find_all(['script', 'style', 'iframe']):
+        tag.decompose()
+    for img in content.find_all('img'):         # smileys, sometimes a photo
+        img.replace_with(img.get('alt') or '[afbeelding]')
+    for br in content.find_all('br'):
+        br.replace_with('\n')
+    for tag in content.find_all(['p', 'li', 'div', 'ul', 'ol']):
+        tag.insert(0, '\n')
+        tag.append('\n')
+    out, size = [], 0
+
+    def add(text, tag):
+        nonlocal size
+        for line in text.split('\n'):
+            line = clean_ws(line)
+            if not line:
+                continue
+            if size + len(line) > MAX_COMMENT_CHARS:
+                if not out:
+                    out.append('<p>%s …</p>' % escape(line[:MAX_COMMENT_CHARS].rsplit(' ', 1)[0]))
+                elif out[-1] != '<p>[…]</p>':
+                    out.append('<p>[…]</p>')
+                size = MAX_COMMENT_CHARS + 1
+                return
+            size += len(line)
+            out.append('<%s>%s</%s>' % (tag, escape(line), tag.split()[0]))
+
+    text = ''
+    for node in content.children:
+        if getattr(node, 'name', None) == 'blockquote':
+            add(text, 'p')
+            text = ''
+            quote = clean_ws(node.get_text())
+            add(quote if len(quote) <= 300 else quote[:300].rsplit(' ', 1)[0] + ' …', 'blockquote')
+        else:
+            text += node.get_text() if hasattr(node, 'get_text') else str(node)
+    add(text, 'p')
+    return out
+
+
+def top_comments(soup):
+    '''The highest rated comments of an article page, replies included.'''
+    found = []
+    for order, reaction in enumerate(soup.find_all('twk-reaction')):
+        body = reaction.find('div', class_='reactieBody', recursive=False)
+        content = body.find('div', class_='reactieContent') if body is not None else None
+        button = body.find(attrs={'score': True}) if body is not None else None
+        user = body.find('a', class_='userName') if body is not None else None
+        if content is None or button is None or user is None or not re.match(r'-?\d+$', button['score']):
+            continue
+        score = int(button['score'])
+        if score < MIN_COMMENT_SCORE:
+            continue
+        # finer score that the site puts in an html comment, to choose between equal scores
+        fine = re.search(r'scorer: (-?[\d.]+(?:,\d+)?)', str(body))
+        fine = float(fine.group(1).replace('.', '').replace(',', '.')) if fine else 0.0
+        reply = body.find('a', class_='replyTo')
+        found.append((-score, -fine, order, {
+            'user': clean_ws(user.get_text()), 'score': score, 'content': content,
+            'reply': clean_ws(reply.get_text()).lstrip('@') if reply is not None else ''}))
+    found.sort(key=lambda x: x[:3])
+    out = []
+    for _, _, _, c in found:
+        c['html'] = comment_html(c.pop('content'))
+        if c['html']:
+            out.append(c)
+        if len(out) == TOP_COMMENTS:
+            break
+    return out
+
+
+def listed_news(soup, today):
+    '''Day page -> articles with full text'''
+    out = []
+    for block in soup.select('.newsContentBlock'):
+        link, meta, body = block.select_one('h1 a[href]'), block.select_one('p.author'), block.select_one('.article')
+        if link is None or meta is None or body is None:
+            continue
+        meta_text = clean_ws(meta.get_text())
+        count = re.search(r'([\d.]+) reacties?', meta_text)
+        when = re.search(r'\d{1,2} [a-z]+ \d{4} (\d\d:\d\d)', meta_text)
+        out.append({'kind': 'Nieuws', 'title': clean_ws(link.get_text()), 'url': link['href'],
+                    'count': number(count.group(1)) if count else 0,
+                    'date': parse_date(meta_text, today), 'time': when.group(1) if when else '',
+                    'author': ', '.join(clean_ws(a.get_text()) for a in meta.select('a[href*="/crew/"]')),
+                    'body': body})
+    return out
+
+
+def listed_others(soup, kind, today):
+    '''/reviews/ or /geek -> articles without text'''
+    out = []
+    for counter in soup.select('.comment-counter[href], .commentCount[href]'):
+        box = counter.find_parent(['twk-ankeiler', 'tr'])
+        title = box.select_one('.ankeiler-title, p.title') if box is not None else None
+        date = box.select_one('.ankeiler-readable-date, .date') if box is not None else None
+        url = counter['href'].split('#')[0]
+        if title is None or date is None or not re.match(SITE + '/(?:reviews|geek)/', url):
+            continue
+        out.append({'kind': kind, 'title': re.sub(r'^\.Geek - ', '', clean_ws(title.get_text())), 'url': url,
+                    'count': number(counter.get('aria-label') or counter.get_text()),
+                    'date': parse_date(date.get_text().split('|')[0], today), 'time': '', 'author': '', 'body': None})
+    return out
+
+
+def joined_chapters(soup):
+    '''A long review has a title and a div.article for every chapter.'''
+    root = BeautifulSoup('<div></div>', 'html.parser').div
+    for part in soup.select('.articleColumn h2.chapter, .articleColumn .article'):
+        if part.find_parent(class_='article') is None and 'hiddenHeading' not in part['class']:
+            root.append(part.extract())
+    return root if root.find(class_='article') is not None else None
+
+
+def article_details(soup):
+    '''NewsArticle/Review block of the page: photo, authors and time'''
+    for script in soup.find_all('script', type='application/ld+json'):
+        try:
+            nodes = json.loads(script.string or '').get('@graph') or []
+        except (ValueError, AttributeError):
+            continue
+        for n in nodes:
+            if isinstance(n, dict) and n.get('headline'):
+                image, authors = n.get('image'), n.get('author') or []
+                image = image[0] if isinstance(image, list) and image else image
+                image = image.get('url') if isinstance(image, dict) else image
+                authors = authors if isinstance(authors, list) else [authors]
+                return {'image': image if isinstance(image, str) else '',
+                        'author': ', '.join(a['name'] for a in authors if isinstance(a, dict) and a.get('name')),
+                        'time': str(n.get('datePublished') or '')[11:16]}
+    return {}
+
+
+def article_html(a):
+    line = [x for x in (a['author'], ('%s %s' % (nl_date(a['date']), a['time'])).strip()) if x]
+    parts = ['<html><head><meta charset="utf-8"/><title>%s</title></head><body>' % escape(a['title']),
+             '<p class="kicker"><b>Nr. %d</b> · %s · %d reacties</p>' % (
+                 a['rank'], escape(' / '.join([a['kind']] + a.get('subjects', [])[:2])), a['count']),
+             '<h1>%s</h1>' % escape(a['title']), '<p class="byline">%s</p>' % escape(' · '.join(line))]
+    body = a['html']
+    if a.get('image') and '<img' not in body:
+        photo = '<p class="photo"><img src="%s" alt=""/></p>' % escape(a['image'], quote=True)
+        lead = re.match(r'\s*<p class="lead">.*?</p>', body, re.S)
+        body = body[:lead.end()] + photo + body[lead.end():] if lead else photo + body
+    parts.append(body)
+    if a.get('comments'):
+        parts.append('<div class="comments"><h2>Uit de reacties</h2>')
+        for c in a['comments']:
+            who = '<b>%s</b>' % escape(c['user'])
+            if c['reply']:
+                who += ' in antwoord op %s' % escape(c['reply'])
+            parts.append('<div class="comment"><p class="who"><span class="score">+%d</span> %s</p>%s</div>' % (
+                c['score'], who, ''.join(c['html'])))
+        parts.append('</div>')
+    parts.append('<p class="more"><a href="%s">%s op tweakers.net</a></p></body></html>' % (
+        escape(a['url'], quote=True), 'Alle %d reacties' % a['count'] if a.get('comments') else 'Artikel en reacties'))
+    return '\n'.join(parts)
+
+
+class Tweakers(BasicNewsRecipe):
+    title = 'Tweakers Weekblad'
+    __author__ = 'mark12postma-prog'
+    description = 'De meest besproken artikelen van de week op tweakers.net, met de beste reacties'
+    language = 'nl'
+    publication_type = 'magazine'
+    encoding = 'utf-8'
+    articles_are_obfuscated = True
+    no_stylesheets = True
+    remove_javascript = True
+    auto_cleanup = False
+    use_embedded_content = False
+    # images are scaled/compressed in preprocess_image
+    compress_news_images = False
+    scale_news_images_to_device = False
+    timeout = 30
+    max_articles_per_feed = 100
+    simultaneous_downloads = 2
+
+    series_name = 'Tweakers Weekblad'
+    conversion_options = {
+        'authors': 'Tweakers', 'publisher': 'Tweakers', 'series': series_name,
+        'series_index': float(datetime.date.today().strftime('%Y%m%d')),
+    }
+
+    extra_css = '''
+        h1 { font-size: 1.5em; line-height: 1.15; text-align: left; margin: 0.1em 0 0.3em 0; }
+        h2 { font-size: 1.15em; text-align: left; margin: 1.2em 0 0.3em 0; page-break-after: avoid; }
+        h3 { font-size: 1em; margin: 0.8em 0 0.2em 0; page-break-after: avoid; }
+        p.kicker { font-size: 0.8em; border-top: 3px solid #b9133c; padding-top: 0.4em; margin: 0; }
+        p.kicker b { color: #b9133c; }
+        p.byline { font-size: 0.8em; font-style: italic; margin: 0 0 0.8em 0; }
+        p.lead { font-weight: bold; margin: 0 0 0.8em 0; }
+        .photo { margin: 0.8em 0; text-align: center; page-break-inside: avoid; }
+        .photo img { max-width: 100%; height: auto; }
+        figcaption { font-size: 0.8em; font-style: italic; text-align: left; }
+        div.infoBox { border: 1px solid #888; padding: 0.3em 0.7em; margin: 1em 0; font-size: 0.9em; }
+        table { border-collapse: collapse; font-size: 0.8em; margin: 0.8em 0; }
+        td, th { border: 1px solid #888; padding: 0.2em 0.4em; text-align: left; }
+        p.note { font-size: 0.8em; font-style: italic; }
+        div.comments { margin-top: 1.5em; border-top: 3px double #000; }
+        div.comments h2 { margin-top: 0.5em; }
+        div.comment { font-size: 0.9em; margin: 0 0 1.1em 0; padding-left: 0.7em; border-left: 3px solid #b9133c; }
+        div.comment p { margin: 0 0 0.5em 0; }
+        div.comment p.who { page-break-after: avoid; }
+        div.comment blockquote { font-style: italic; color: #444; margin: 0 0 0.5em 1em; }
+        span.score { color: #b9133c; font-weight: bold; }
+        p.more { font-size: 0.8em; margin-top: 1.2em; }
+        .article_date { display: block; font-size: 0.7em; font-family: serif; }
+        .calibre_navbar p { display: none; }
+    '''
+
+    def _soup(self, url):
+        with self._lock:
+            for attempt in range(MAX_RETRIES + 1):
+                time.sleep(PAGE_DELAY)
+                try:
+                    raw = self._br.open_novisit(url, timeout=self.timeout).read()
+                    break
+                except Exception as err:
+                    if getattr(err, 'code', None) != 429 or attempt == MAX_RETRIES:
+                        raise
+                    wait = str((getattr(err, 'hdrs', None) or {}).get('Retry-After') or '')
+                    wait = min(int(wait), 300) if wait.isdigit() else RETRY_WAIT
+                    self.log('Too many requests: waiting %d seconds' % wait)
+                    time.sleep(wait)
+        return BeautifulSoup(raw.decode('utf-8', 'replace'), 'html.parser')
+
+    def _now(self):
+        return datetime.datetime.now(TZ)
+
+    def _set_edition(self, today):
+        self._today = today
+        year, week, _ = today.isocalendar()
+        self._week = 'week %d, %d' % (week, year)
+        self.timefmt = ' [%s]' % self._week     # literal text
+        # calibre reads the conversion options after the download
+        self.conversion_options = dict(self.conversion_options, series_index=float(today.strftime('%Y%m%d')))
+
+    def publication_date(self):
+        d = self._today
+        return datetime.datetime(d.year, d.month, d.day, 12, tzinfo=datetime.timezone.utc)
+
+    def _candidates(self, today):
+        arts, failed = [], []
+        for n in range(DAYS_BACK + 1):
+            day = today - datetime.timedelta(days=n)
+            try:
+                arts += listed_news(self._soup('%s/nieuws/list/%s' % (SITE, day.strftime('%Y%m%d'))), today)
+            except Exception as err:
+                code = getattr(err, 'code', None)
+                if code in (401, 403, 429):
+                    self.abort_recipe_processing(
+                        'Tweakers: de site weigert de toegang (HTTP %s), waarschijnlijk vanwege dit netwerk / '
+                        'the site refuses access, probably because of this network' % code)
+                failed.append(day)
+                self.log.warn('No news of %s: %s' % (day, err))
+        if len(failed) > 1:         # a ranking without these days would be wrong
+            self.abort_recipe_processing('Tweakers: %d dagpagina\'s niet geladen / day pages failed' % len(failed))
+        for path, kind in (('/reviews/', 'Review & achtergrond'), ('/geek', '.Geek')):
+            try:
+                arts += listed_others(self._soup(SITE + path), kind, today)
+            except Exception as err:
+                self.log.warn('%s skipped: %s' % (path, err))
+        first = today - datetime.timedelta(days=DAYS_BACK)
+        unique = {a['url']: a for a in reversed(arts) if a['date'] and first <= a['date'] <= today}
+        return sorted(unique.values(), key=lambda a: (-a['count'], a['url']))
+
+    def _complete(self, a):
+        '''Comments, and the text if there is none yet. False: article cannot be used.'''
+        if not self._blocked:
+            try:
+                soup = self._soup(a['url'])
+                a['comments'] = top_comments(soup)
+                a['subjects'] = [clean_ws(x.get_text()) for x in soup.select('a.relatedSubject')]
+                details = article_details(soup)
+                a['image'] = details.get('image')
+                a['author'] = a['author'] or details.get('author') or ''
+                a['time'] = a['time'] or details.get('time') or ''
+                if a['body'] is None:
+                    a['body'] = joined_chapters(soup)
+            except Exception as err:
+                if getattr(err, 'code', None) in (401, 403, 429):
+                    self._blocked = True
+                    self.log.warn('The site refuses the article pages (%s): no comments from here on' % err)
+                else:
+                    self.log.warn('No comments for %s: %s' % (a['url'], err))
+        if a['body'] is None:
+            return False
+        a['html'] = article_body(a.pop('body'))
+        return bool(a['html'])
+
+    def parse_index(self):
+        self._br = self.get_browser()
+        self._lock = threading.Lock()
+        self._blocked = False
+        self._pages = {}
+        today = self._now().date()
+        self._set_edition(today)
+        ranking = self._candidates(today)
+        if not ranking:
+            self.abort_recipe_processing('Tweakers: geen artikelen gevonden, is de site veranderd? / no articles found')
+        self.log('%d articles this week' % len(ranking))
+        limit = 4 if self.test else TOP_N
+        top = []
+        for a in ranking:
+            if self._complete(a):
+                a['rank'] = len(top) + 1
+                top.append(a)
+                self.log('%2d. %4d  %s (%d comments shown)' % (a['rank'], a['count'], a['title'], len(a.get('comments', []))))
+            if len(top) == limit:
+                break
+        self._top = top
+
+        sections = [('Voorpagina', top[:FRONT_PAGE])]
+        for name, kind in (('Nieuws', 'Nieuws'), ('Reviews & achtergrond', 'Review & achtergrond'), ('.Geek', '.Geek')):
+            sections.append((name, [a for a in top[FRONT_PAGE:] if a['kind'] == kind]))
+        index = []
+        for name, arts in sections:
+            feed = []
+            for a in arts:
+                self._pages[a['url']] = a
+                lead = BeautifulSoup(a['html'], 'html.parser').find('p')
+                feed.append({'title': a['title'], 'url': a['url'], 'description': clean_ws(lead.get_text()) if lead else '',
+                             'date': 'Nr. %d · %d reacties · %s' % (a['rank'], a['count'], nl_date(a['date']))})
+            if feed:
+                index.append((name, feed))
+        return index
+
+    def get_obfuscated_article(self, url):
+        pt = PersistentTemporaryFile('_tweakers.html')
+        pt.write(article_html(self._pages[url]).encode('utf-8'))
+        pt.close()
+        return pt.name
+
+    def populate_article_metadata(self, article, soup, first):
+        # calibre turns the link of an article to its own page into a (wrong) local path
+        for a in soup.select('p.more a'):
+            a['href'] = article.url
+
+    def preprocess_image(self, img_data, image_url):
+        from PIL import Image, ImageEnhance
+        try:
+            im = Image.open(BytesIO(img_data))
+            if im.mode in ('RGBA', 'LA', 'P'):      # transparent parts become white, not black
+                im = im.convert('RGBA')
+                im = Image.alpha_composite(Image.new('RGBA', im.size, 'white'), im)
+            im = im.convert('RGB')
+            im.thumbnail((SCREEN_W, SCREEN_H), Image.LANCZOS)
+            im = ImageEnhance.Contrast(ImageEnhance.Color(im).enhance(IMAGE_COLOR_BOOST)).enhance(IMAGE_CONTRAST_BOOST)
+            buf = BytesIO()
+            im.save(buf, 'JPEG', quality=IMAGE_JPEG_QUALITY, optimize=True)
+            return buf.getvalue()
+        except Exception:
+            return img_data
+
+    # ----------------------------- cover ------------------------------
+    def get_cover_url(self):
+        try:
+            pt = PersistentTemporaryFile('_cover.jpg')
+            pt.write(self._cover())
+            pt.close()
+            return pt.name
+        except Exception as err:
+            self.log.warn('No cover: %s' % err)
+
+    def _cover(self):
+        '''Front page: masthead, photo and headline of number 1, then numbers 2 to 5.'''
+        from PIL import Image, ImageDraw, ImageFont, ImageOps
+        red, black, grey, margin = '#b9133c', '#111111', '#555555', 60
+        page = Image.new('RGB', (SCREEN_W, SCREEN_H), 'white')
+        draw = ImageDraw.Draw(page)
+
+        def font(size, name='Serif-Bold'):
+            return ImageFont.truetype(P('fonts/liberation/Liberation%s.ttf' % name), size)
+
+        def wrapped(text, y, f, x=margin, lines=3, fill=black):
+            rows, row = [], ''
+            for word in text.split():
+                if row and draw.textlength(row + ' ' + word, font=f) > SCREEN_W - margin - x:
+                    rows.append(row)
+                    row = word
+                else:
+                    row = (row + ' ' + word).strip()
+            rows.append(row)
+            if len(rows) > lines:
+                rows = rows[:lines]
+                rows[-1] = rows[-1].rsplit(' ', 1)[0] + ' …'
+            for row in rows:
+                draw.text((x, y), row, font=f, fill=fill)
+                y += int(f.size * 1.15)
+            return y
+
+        f = font(150)
+        draw.text(((SCREEN_W - draw.textlength('Tweakers', font=f)) / 2, 30), 'Tweakers', font=f, fill=black)
+        draw.rectangle((margin, 215, SCREEN_W - margin, 221), fill=red)
+        first = self._today - datetime.timedelta(days=DAYS_BACK)
+        small = font(34, 'Sans-Regular')
+        draw.text((margin, 235), 'Weekblad · ' + self._week, font=small, fill=grey)
+        period = '%d %s – %d %s' % (first.day, MONTHS[first.month - 1], self._today.day, MONTHS[self._today.month - 1])
+        draw.text((SCREEN_W - margin - draw.textlength(period, font=small), 235), period, font=small, fill=grey)
+        y = 300
+        for a in self._top:         # photo of the highest article that has one
+            m = re.search(r'<img[^>]* src="([^"]+)"', ' ' + a['html'])
+            url = a.get('image') or (m.group(1).replace('&amp;', '&') if m else '')
+            if not url or a['rank'] > 1:
+                break
+            try:
+                photo = Image.open(BytesIO(self._br.open_novisit(url, timeout=self.timeout).read())).convert('RGB')
+                page.paste(ImageOps.fit(photo, (SCREEN_W - 2 * margin, 560)), (margin, y))
+                y += 580
+            except Exception as err:
+                self.log.warn('No photo on the cover: %s' % err)
+        y = wrapped(self._top[0]['title'], y, font(74 if y > 300 else 110), lines=4)
+        draw.text((margin, y + 8), '%d reacties' % self._top[0]['count'], font=small, fill=red)
+        y += 75
+        for a in self._top[1:FRONT_PAGE]:
+            if y > SCREEN_H - 130:
+                break
+            draw.line((margin, y, SCREEN_W - margin, y), fill='#bbbbbb', width=2)
+            draw.text((margin, y + 12), str(a['rank']), font=font(66), fill=red)
+            y = max(wrapped(a['title'], y + 14, font(42), x=margin + 80, lines=2), y + 90) + 14
+        buf = BytesIO()
+        page.save(buf, 'JPEG', quality=85)
+        return buf.getvalue()

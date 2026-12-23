@@ -74,7 +74,15 @@ jobs:
         if: ${{ success() }}
         run: |
           declare -A recipe_paths
+          # A recipe with a line like "# run-days: 6" is only built on those
+          # weekdays (1 = Monday ... 7 = Sunday) in scheduled runs; a manual
+          # run builds everything.
+          today=$(TZ=Europe/Amsterdam date +%u)
           add_recipe() {
+            local days="$(sed -n 's/^# run-days: *//p' "$recipe_path" 2>/dev/null | head -n 1)"
+            if [ "$GITHUB_EVENT_NAME" = 'schedule' ] && [ -n "$days" ] && [[ "$days" != *"$today"* ]]; then
+              echo "Not scheduled today: $recipe_path"; return
+            fi
             local name="$(basename "$recipe_path")"
             local key=$(echo "$name" | md5sum | cut -d ' ' -f 1)
             recipe_paths[$key]="$recipe_path"
