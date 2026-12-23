@@ -487,7 +487,11 @@ def add_full_text(art, blocks):
     def norm(s):
         return re.sub(r'\W+', '', s).lower()
     lead, title = norm(art['lead']), norm(art['title'])
-    blocks = [b for b in blocks or [] if norm(b[1]) not in ('', lead, title)]
+    skip = {'', lead, title, norm(''.join(art['authors']))} | {norm(x) for x in art['authors']}
+    blocks = [b for b in blocks or [] if norm(b[1]) not in skip]
+    # the lead again, behind a place name ("Kollum Een tien bij vier ...")
+    if blocks and lead and norm(blocks[0][1]).endswith(lead) and len(norm(blocks[0][1])) <= len(lead) + 40:
+        blocks = blocks[1:]
     if not blocks:
         return None
     # text that starts with the lead: no separate lead
