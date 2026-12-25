@@ -34,7 +34,7 @@ from calibre.web.feeds.news import BasicNewsRecipe
 TOP_N = 25                      # number of articles
 COVER_ITEMS = 5                 # headlines on the cover
 DAYS_BACK = 7
-TOP_COMMENTS = 5                # comments per article
+TOP_COMMENTS = 5                # best comments per article, each with the conversation that leads to it
 MIN_COMMENT_SCORE = 1           # moderation score: -1 (unwanted) ... +3 (spotlight)
 MAX_COMMENT_CHARS = 1500        # longer comments are cut off after a paragraph
 MAX_IMAGES = 25                 # per article
@@ -218,15 +218,36 @@ def comment_html(content):
     return out
 
 
-def top_comments(soup):
-    '''The highest rated comments of an article page, replies included.'''
+def reaction_body(reaction):
+    return reaction.find('div', class_='reactieBody', recursive=False)
+
+
+def read_comment(reaction, best):
+    '''One comment as a dict; a removed comment keeps its place in the conversation.'''
+    body = reaction_body(reaction)
+    user = content = reply = button = None
+    if body is not None:
+        user, reply = body.find('a', class_='userName'), body.find('a', class_='replyTo')
+        content, button = body.find('div', class_='reactieContent'), body.find(attrs={'score': True})
+    score = button['score'] if button is not None else ''
+    return {'user': clean_ws(user.get_text()) if user is not None else 'Onbekend', 'best': best,
+            'score': int(score) if re.match(r'-?\d+$', score) else None,
+            'reply': clean_ws(reply.get_text()).lstrip('@') if reply is not None else '',
+            'html': (comment_html(content) if content is not None else []) or ['<p>[reactie niet beschikbaar]</p>']}
+
+
+def top_threads(soup):
+    '''The highest rated comments of an article page, replies included, each with all the comments it
+    builds on. Returns conversations (lists of comments); best comments in the same one are combined.'''
     found = []
-    for order, reaction in enumerate(soup.find_all('twk-reaction')):
-        body = reaction.find('div', class_='reactieBody', recursive=False)
+    reactions = soup.find_all('twk-reaction')
+    for order, reaction in enumerate(reactions):
+        body = reaction_body(reaction)
         content = body.find('div', class_='reactieContent') if body is not None else None
         button = body.find(attrs={'score': True}) if body is not None else None
-        user = body.find('a', class_='userName') if body is not None else None
-        if content is None or button is None or user is None or not re.match(r'-?\d+$', button['score']):
+        if content is None or button is None or not re.match(r'-?\d+$', button['score']):
+            continue
+        if not content.get_text(strip=True) and content.find('img') is None:
             continue
         score = int(button['score'])
         if score < MIN_COMMENT_SCORE:
@@ -234,19 +255,16 @@ def top_comments(soup):
         # finer score that the site puts in an html comment, to choose between equal scores
         fine = re.search(r'scorer: (-?[\d.]+(?:,\d+)?)', str(body))
         fine = float(fine.group(1).replace('.', '').replace(',', '.')) if fine else 0.0
-        reply = body.find('a', class_='replyTo')
-        found.append((-score, -fine, order, {
-            'user': clean_ws(user.get_text()), 'score': score, 'content': content,
-            'reply': clean_ws(reply.get_text()).lstrip('@') if reply is not None else ''}))
+        found.append((-score, -fine, order, reaction))
     found.sort(key=lambda x: x[:3])
-    out = []
-    for _, _, _, c in found:
-        c['html'] = comment_html(c.pop('content'))
-        if c['html']:
-            out.append(c)
-        if len(out) == TOP_COMMENTS:
-            break
-    return out
+
+    # a reply is nested in the comment it answers, so its parents are the conversation
+    threads, best = {}, set()       # first comment -> the comments to show
+    for _, _, _, reaction in found[:TOP_COMMENTS]:
+        chain = [reaction] + reaction.find_parents('twk-reaction')
+        best.add(id(reaction))
+        threads.setdefault(id(chain[-1]), set()).update(id(r) for r in chain)
+    return [[read_comment(r, id(r) in best) for r in reactions if id(r) in shown] for shown in threads.values()]
 
 
 def listed_news(soup, today):
@@ -326,12 +344,17 @@ def article_html(a):
     parts.append(body)
     if a.get('comments'):
         parts.append('<div class="comments"><h2>Uit de reacties</h2>')
-        for c in a['comments']:
-            who = '<b>%s</b>' % escape(c['user'])
-            if c['reply']:
-                who += ' in antwoord op %s' % escape(c['reply'])
-            parts.append('<div class="comment"><p class="who"><span class="score">+%d</span> %s</p>%s</div>' % (
-                c['score'], who, ''.join(c['html'])))
+        for thread in a['comments']:
+            parts.append('<div class="thread">')
+            for n, c in enumerate(thread):
+                who = '<b>%s</b>' % escape(c['user'])
+                if c['reply']:
+                    who += ' in antwoord op %s' % escape(c['reply'])
+                if c['score'] is not None:
+                    who = '<span class="score">%s</span> %s' % ('%+d' % c['score'] if c['score'] else '0', who)
+                parts.append('<div class="comment%s%s"><p class="who">%s</p>%s</div>' % (
+                    ' reply' if n else '', ' best' if c['best'] else '', who, ''.join(c['html'])))
+            parts.append('</div>')
         parts.append('</div>')
     parts.append('<p class="more"><a href="%s">%s op tweakers.net</a></p></body></html>' % (
         escape(a['url'], quote=True), 'Alle %d reacties' % a['count'] if a.get('comments') else 'Artikel en reacties'))
@@ -380,11 +403,15 @@ class Tweakers(BasicNewsRecipe):
         p.note { font-size: 0.8em; font-style: italic; }
         div.comments { margin-top: 1.5em; border-top: 3px double #000; }
         div.comments h2 { margin-top: 0.5em; }
-        div.comment { font-size: 0.9em; margin: 0 0 1.1em 0; padding-left: 0.7em; border-left: 3px solid #b9133c; }
-        div.comment p { margin: 0 0 0.5em 0; }
+        div.thread { margin: 0 0 1.6em 0; }
+        div.comment { font-size: 0.9em; margin: 0 0 0.9em 0; padding-left: 0.7em; border-left: 1px solid #000; }
+        div.reply { margin-left: 1em; }
+        div.best { border-left: 4px solid #b9133c; }
+        div.comment p { margin: 0 0 0.5em 0; word-wrap: break-word; overflow-wrap: break-word; }
         div.comment p.who { page-break-after: avoid; }
         div.comment blockquote { font-style: italic; color: #444; margin: 0 0 0.5em 1em; }
-        span.score { color: #b9133c; font-weight: bold; }
+        span.score { font-weight: bold; }
+        div.best span.score { color: #b9133c; }
         p.more { font-size: 0.8em; margin-top: 1.2em; }
         .article_date { display: block; font-size: 0.7em; font-family: serif; }
         .calibre_navbar p { display: none; }
@@ -451,7 +478,7 @@ class Tweakers(BasicNewsRecipe):
         if not self._blocked:
             try:
                 soup = self._soup(a['url'])
-                a['comments'] = top_comments(soup)
+                a['comments'] = top_threads(soup)
                 details = article_details(soup)
                 a['image'] = details.get('image')
                 a['author'] = a['author'] or details.get('author') or ''
@@ -486,7 +513,9 @@ class Tweakers(BasicNewsRecipe):
             if self._complete(a):
                 a['rank'] = len(top) + 1
                 top.append(a)
-                self.log('%2d. %4d  %s (%d comments shown)' % (a['rank'], a['count'], a['title'], len(a.get('comments', []))))
+                shown = [c for thread in a.get('comments', []) for c in thread]
+                self.log('%2d. %4d  %s (%d comments shown, %d of them best)' % (
+                    a['rank'], a['count'], a['title'], len(shown), sum(c['best'] for c in shown)))
             if len(top) == limit:
                 break
         self._top = top
