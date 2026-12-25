@@ -45,7 +45,11 @@ MAX_RETRIES = 2                 # ... at most x times per page
 # Kobo Libra Colour (1264x1680)
 SCREEN_W, SCREEN_H = 1264, 1680
 IMAGE_JPEG_QUALITY = 60
-IMAGE_COLOR_BOOST = 1.15        # 1.0 = unchanged
+# Colours, tuned on a Kobo Libra Colour (Kaleido 3) with test charts: the screen shows all greys, but
+# above about half saturation a colour does not get any stronger. Same setting as NRC and Volkskrant.
+IMAGE_COLOR_BOOST = 1.4         # for dull colours; fades to 1.0 (unchanged) at IMAGE_COLOR_LIMIT
+IMAGE_COLOR_LIMIT = 150         # saturation (0-255) that the screen cannot exceed
+IMAGE_DARK_LIFT = 0.06          # makes dark photos a little lighter; 0 = off
 IMAGE_CONTRAST_BOOST = 1.05
 # ====================================================================
 
@@ -361,6 +365,17 @@ def article_html(a):
     return '\n'.join(parts)
 
 
+def kobo_colours(im):
+    from PIL import Image, ImageEnhance, ImageFilter, ImageStat
+    dull = im.convert('HSV').getchannel('S').point(lambda s: max(0, 255 - s * 255 // IMAGE_COLOR_LIMIT))
+    light = ImageStat.Stat(im.convert('L')).mean[0]
+    im = Image.composite(ImageEnhance.Color(im).enhance(IMAGE_COLOR_BOOST), im, dull)
+    gamma = 1 - IMAGE_DARK_LIFT * max(0, min(1, (170 - light) / 90))
+    im = im.point([round(255 * (i / 255) ** gamma) for i in range(256)] * 3)
+    im = ImageEnhance.Contrast(im).enhance(IMAGE_CONTRAST_BOOST)
+    return im.filter(ImageFilter.UnsharpMask(1.2, 25, 2))
+
+
 class Tweakers(BasicNewsRecipe):
     title = 'Tweakers Weekblad'
     __author__ = 'mark12postma-prog'
@@ -544,7 +559,7 @@ class Tweakers(BasicNewsRecipe):
             a['href'] = article.url
 
     def preprocess_image(self, img_data, image_url):
-        from PIL import Image, ImageEnhance
+        from PIL import Image
         try:
             im = Image.open(BytesIO(img_data))
             if im.mode in ('RGBA', 'LA', 'P'):      # transparent parts become white, not black
@@ -552,7 +567,7 @@ class Tweakers(BasicNewsRecipe):
                 im = Image.alpha_composite(Image.new('RGBA', im.size, 'white'), im)
             im = im.convert('RGB')
             im.thumbnail((SCREEN_W, SCREEN_H), Image.LANCZOS)
-            im = ImageEnhance.Contrast(ImageEnhance.Color(im).enhance(IMAGE_COLOR_BOOST)).enhance(IMAGE_CONTRAST_BOOST)
+            im = kobo_colours(im)
             buf = BytesIO()
             im.save(buf, 'JPEG', quality=IMAGE_JPEG_QUALITY, optimize=True)
             return buf.getvalue()
