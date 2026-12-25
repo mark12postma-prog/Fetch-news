@@ -1,29 +1,46 @@
 #!/usr/bin/env python
 import datetime
+import copy
 import json
+import os
 import re
 import io
 from PIL import Image, ImageEnhance
 from contextlib import closing
+from urllib.parse import urljoin
 
+from lxml import etree
 from lxml import html as lxml_html
 from mechanize import Request
 
 from calibre.web.feeds.recipes import BasicNewsRecipe
 
 
-def _cls(name):
-    '''XPath test for an exact class token ("x" must not match "x-positioned").'''
-    return 'contains(concat(" ", normalize-space(@class), " "), " %s ")' % name
-
-
-def _keep_div(name):
-    '''XPath for a div with this class, plus everything inside it.'''
-    return '//div[%s]/descendant-or-self::*' % _cls(name)
-
-
 _KEYWORD_RE = re.compile(r'<span class="keyword">([^<]+)</span>\s*')
-_CREDIT_RE = re.compile(r"foto(?:’s|'s|s)?\b", re.I)
+
+# Parts of the page that are not part of the article
+_DROP_TAGS = {'script', 'style', 'svg', 'button', 'form', 'iframe', 'nav', 'video', 'audio', 'template', 'dialog',
+              'input', 'select', 'dmt-icon', 'dmt-util-bar', 'dmt-youtube', 'dmt-survey', 'games-hub-player'}
+_DROP_CLASSES = {'dmt-preferred-source', 'dmt-article-suggestion', 'dmt-card-slider', 'dmt-signup',
+                 'dmt-inline-navigation', 'dmt-table-of-contents', 'dmt-share-article', 'puzzle-embed-holder',
+                 'article-media--video', 'agno-player-figure', 'trust__message', 'visually-hidden',
+                 'vorm__article-footer'}
+_INLINE_KEEP = {'em', 'strong', 'i', 'b', 'br', 'sup', 'sub', 'a'}
+_BLOCKS = {'p', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'div', 'section', 'article', 'aside', 'figure', 'picture', 'img',
+           'ul', 'ol', 'dl', 'dt', 'dd', 'table', 'blockquote', 'hr', 'noscript', 'header', 'footer'}
+
+
+def _squash(text):
+    return ' '.join((text or '').split())
+
+
+def _classes(el):
+    return set((el.get('class') or '').split())
+
+
+def _find(el, name):
+    '''Elements below el with this exact class.'''
+    return el.xpath('.//*[contains(concat(" ", normalize-space(@class), " "), " %s ")]' % name)
 
 
 class NRC(BasicNewsRecipe):
@@ -41,13 +58,15 @@ class NRC(BasicNewsRecipe):
     touchscreen = True
 
     # Book metadata, written into the finished EPUB. The index is the issue date as YYYYMMDD
-    # so the issues sort chronologically; get_cover_url() replaces today's date with the
+    # so the issues sort chronologically; _set_issue_date() replaces today's date with the
     # date of the issue itself (there is no Sunday paper). Change series_name to taste.
     series_name = 'NRC Handelsblad'
     conversion_options = {
         'series': series_name,
         'series_index': float(datetime.date.today().strftime('%Y%m%d')),
+        'disable_font_rescaling': True,     # keep the font sizes of extra_css
     }
+    _issue_date = None
 
 
     # Images
@@ -69,60 +88,42 @@ class NRC(BasicNewsRecipe):
 
 
 
-    # The article header (title, intro, first image) is not a sibling of the
-    # text block, and every part of it has "header" in its class name, which
-    # auto_cleanup treats as page furniture. preprocess_raw_html() moves the
-    # header into the text block; auto_cleanup_keep then protects the parts
-    # we want. The byline and the share bar are left out on purpose.
-    auto_cleanup = True
-    auto_cleanup_keep = '|'.join([
-        '//header[%s]' % _cls('vorm__article-header'),
-        _keep_div('dmt-header__headline'),   # title
-        _keep_div('dmt-header__abstract'),   # section label + intro
-        _keep_div('dmt-header__image'),      # first image + caption
-    ])
-
-    # Safety net: runs after auto_cleanup
-    remove_tags = [
-        dict(
-            attrs={
-                'class': [
-                    'vorm__article-footer',
-                    'dmt-header__util-bar',
-                    'dmt-header__byline',
-                    'dmt-signup',
-                    'dmt-preferred-source',
-                ]
-            }
-        ),
-        dict(name=['script', 'noscript', 'style', 'dmt-util-bar']),
-    ]
-    remove_attributes = ['class', 'id', 'name', 'style']
+    # The article is rebuilt from scratch in preprocess_raw_html(): auto_cleanup
+    # threw away cartoons and the layout of captions, and kept the text of buttons.
+    auto_cleanup = False
 
     extra_css = '''
-        h1, h2 { hyphens: none; text-align: left; page-break-after: avoid; }
-        h1 { font-size: 1.44em; line-height: 1.15; margin: 0.4em 0 0.5em 0; }
-        h2 { font-size: 1.2em; line-height: 1.2; margin: 1.4em 0 0.4em 0; }
+        h1, h2, h3 { -webkit-hyphens: none; hyphens: none; text-align: left; page-break-after: avoid; }
+        h1 { font-size: 1.45em; line-height: 1.15; margin: 0.4em 0 0.5em 0; }
+        h2 { font-size: 1.2em; line-height: 1.2; margin: 1.3em 0 0.4em 0; }
+        h3 { font-size: 1.05em; line-height: 1.2; margin: 1.1em 0 0.3em 0; }
         p { margin: 0; text-indent: 1.2em; text-align: justify;
-            hyphens: auto; orphans: 2; widows: 2; }
-        h1 + p, h2 + p, p.nrc-caption + p, p.nrc-credit + p { text-indent: 0; }
-        p.nrc-label { text-indent: 0; text-align: left; color: #444;
-                      font-variant: small-caps; letter-spacing: 0.08em;
-                      hyphens: none; }
+            -webkit-hyphens: auto; -epub-hyphens: auto; hyphens: auto; orphans: 2; widows: 2; }
+        h1 + p, h2 + p, h3 + p, p.nrc-caption + p, p.nrc-credit + p, p.nrc-intro + p { text-indent: 0; }
+        p.nrc-label { text-indent: 0; text-align: left; font-variant: small-caps; letter-spacing: 0.08em;
+                     -webkit-hyphens: none; hyphens: none; }
         p.nrc-intro { text-indent: 0; text-align: left; font-style: italic;
-                      font-size: 1.1em; line-height: 1.3;
-                      margin: 0.2em 0 0.8em 0; padding-bottom: 0.6em;
-                      border-bottom: 0.5pt solid #888; }
-        p.nrc-img { text-indent: 0; text-align: center; margin-top: 0.8em;
-                    page-break-inside: avoid; page-break-after: avoid; }
+                     font-size: 1.1em; line-height: 1.3;
+                     margin: 0.2em 0 0.8em 0; padding-bottom: 0.6em;
+                     border-bottom: 1px solid #000; }
+        p.nrc-img { text-indent: 0; text-align: center; margin: 0.8em 0 0.2em 0;
+                   page-break-inside: avoid; page-break-after: avoid; }
         img { max-width: 100%; }
-        p.nrc-caption, p.nrc-credit { text-indent: 0; text-align: right;
-                    font-size: 0.83em; font-style: italic; color: #444;
-                    hyphens: none; }
-        p.nrc-credit { margin-bottom: 0.8em; }
+        p.nrc-caption, p.nrc-credit { text-indent: 0; text-align: left; font-size: 0.83em;
+                   line-height: 1.25; -webkit-hyphens: none; hyphens: none; }
+        p.nrc-caption { font-style: italic; }
+        p.nrc-credit { font-size: 0.75em; margin-bottom: 0.9em; }
+        blockquote { margin: 0.8em 1.5em; font-style: italic; }
+        blockquote p { text-indent: 0; text-align: left; }
+        p.nrc-question { font-weight: bold; text-indent: 0; text-align: left; margin: 0.9em 0 0.2em 0;
+                         page-break-after: avoid; }
+        p.nrc-question + p { text-indent: 0; }
+        p.nrc-dt { font-weight: bold; text-indent: 0; margin-top: 0.6em; page-break-after: avoid; }
+        div.nrc-box { border: 1px solid #000; padding: 0.4em 0.8em; margin: 1em 0; font-size: 0.92em; }
+        table { border-collapse: collapse; font-size: 0.8em; margin: 0.8em 0; }
+        td, th { border: 1px solid #000; padding: 0.2em 0.4em; text-align: left; }
+        .calibre_navbar p { display: none; }
     '''
-
-
 
     frontpage = None
 
@@ -135,6 +136,21 @@ class NRC(BasicNewsRecipe):
         if not title:
             return title
         return _KEYWORD_RE.sub(r'\1 ', title)
+
+    def _set_issue_date(self, day):
+        '''Date the book after the paper itself. On days without a new paper (Sundays, holidays) the
+        site still shows the previous one: stop, unless NEWS_ALLOW_OLD is set (for a run by hand).'''
+        if day < datetime.date.today() and not os.environ.get('NEWS_ALLOW_OLD'):
+            self.abort_recipe_processing('%s: geen nieuwe krant vandaag, de laatste is van %s / no new paper today'
+                                         % (self.title, day.isoformat()))
+        self._issue_date = day
+        self.timefmt = day.strftime(' [%a, %d %b %Y]')
+        # calibre reads the conversion options after the download
+        self.conversion_options = dict(self.conversion_options, series_index=float(day.strftime('%Y%m%d')))
+
+    def publication_date(self):
+        d = self._issue_date or datetime.date.today()
+        return datetime.datetime(d.year, d.month, d.day, 12, tzinfo=datetime.timezone.utc)
 
     def parse_index(self):
         sections = []
@@ -154,6 +170,7 @@ class NRC(BasicNewsRecipe):
                 issues = json.loads(r.read())
                 if len(issues) > 0:
                     issue_date = datetime.datetime.strptime(issues[0]['published_at'], '%Y-%m-%dT%H:%M:%SZ')
+                    self._set_issue_date(issue_date.date())
                     issue_url = self._monthly_list_url(issue_date, '%Y/%m/%d/')
                     # self.frontpage = issues[0]['frontpage']
                     self.frontpage = issues[0]['frontpage_images']['full']
@@ -179,19 +196,209 @@ class NRC(BasicNewsRecipe):
             sections.append((section['name'], articles))
         return sections
 
+    # ------------------------------------------------------------------
+    # Articles: rebuild a clean page from the article markup
+    # ------------------------------------------------------------------
+
+    def _image_url(self, node, page_url):
+        '''Smallest image that fills the screen, or else the largest one there is.'''
+        cands, plain = [], None
+        for el in ([node] if node.tag == 'img' else node.iter('img', 'source')):
+            for attr in ('srcset', 'data-srcset'):
+                cands += [(int(w), u) for u, w in re.findall(r'(\S+)\s+(\d+)w', el.get(attr) or '')]
+            if el.tag == 'img':
+                for dim in ('width', 'height'):
+                    if (el.get(dim) or '').isdigit() and int(el.get(dim)) < 60:
+                        return None     # icon, counter
+                for attr in ('data-src-medium', 'data-src', 'src'):
+                    src = (el.get(attr) or '').split('|')[0].strip()
+                    if src and not src.startswith('data:'):
+                        plain = plain or src
+        large = [c for c in cands if c[0] >= self.screen_size[0]]
+        url = min(large)[1] if large else max(cands)[1] if cands else plain
+        if not url or url.lower().split('?')[0].endswith('.svg'):
+            return None
+        return urljoin(page_url, url)
+
+    @staticmethod
+    def _inline(tag, node, cls=None):
+        '''Copy of node as a clean <tag> that keeps only basic inline markup.'''
+        node = copy.deepcopy(node)
+        etree.strip_elements(node, etree.Comment, 'script', 'style', 'noscript', 'svg', 'button', 'figure',
+                             'dmt-icon', with_tail=False)
+        for kw in _find(node, 'keyword'):
+            kw.tag = 'strong'
+            kw.tail = ' ' + (kw.tail or '').lstrip()
+        drop = {d.tag for d in node.iter() if d is not node and isinstance(d.tag, str)
+                and d.tag not in _INLINE_KEEP}
+        if drop:
+            etree.strip_tags(node, *drop)
+        new = lxml_html.Element(tag)
+        new.text = (node.text or '').lstrip()
+        for child in list(node):
+            new.append(child)
+        for d in new.iter():
+            href = d.get('href') if d.tag == 'a' else None
+            d.attrib.clear()
+            if href and href.startswith('http'):
+                d.set('href', href)
+        if cls:
+            new.set('class', cls)
+        return new
+
+    def _add(self, out, tag, node, cls=None):
+        '''Append node (an element or a text) to out, unless it is empty.'''
+        if isinstance(node, str):
+            el = lxml_html.Element(tag)
+            el.text = _squash(node)
+            if cls:
+                el.set('class', cls)
+        else:
+            el = self._inline(tag, node, cls)
+        if _squash(el.text_content()):
+            out.append(el)
+            if cls not in ('nrc-caption', 'nrc-credit'):
+                self._count(out, 'text')
+
+    @staticmethod
+    def _count(out, what):
+        root = out
+        while root.getparent() is not None:
+            root = root.getparent()
+        root.set(what, str(int(root.get(what) or 0) + 1))
+
+    def _figure(self, node, out, page_url):
+        src = self._image_url(node, page_url)
+        root = out
+        while root.getparent() is not None:
+            root = root.getparent()
+        if not src or src in root.xpath('.//img/@src'):
+            return
+        p = etree.SubElement(out, 'p')
+        p.set('class', 'nrc-img')
+        etree.SubElement(p, 'img').set('src', src)
+        self._count(out, 'images')
+        captions, credits = _find(node, 'caption'), _find(node, 'credit')
+        if not captions and not credits:
+            captions = [c for c in node.iter('figcaption') if _squash(c.text_content())][-1:]
+        for c in captions[:1]:
+            self._add(out, 'p', c, 'nrc-caption')
+        for c in credits[:1]:
+            self._add(out, 'p', c, 'nrc-credit')
+
+    def _walk(self, node, out, page_url):
+        if _squash(node.text):
+            self._add(out, 'p', node.text)
+        for child in node:
+            if isinstance(child.tag, str):
+                self._block(child, out, page_url)
+            if _squash(child.tail):
+                self._add(out, 'p', child.tail)
+
+    def _block(self, el, out, page_url):
+        tag, css = el.tag, _classes(el)
+        if tag in _DROP_TAGS or css & _DROP_CLASSES or el.get('slot') == 'content':
+            return
+        if tag in ('figure', 'picture', 'img'):
+            self._figure(el, out, page_url)
+        elif 'article-heading--double' in css:
+            for fig in el.iter('figure'):
+                self._figure(fig, out, page_url)
+            label, title = (_find(el, 'article-heading--double__' + x) for x in ('vlag', 'title'))
+            if title:
+                for x in label[:1]:
+                    self._add(out, 'p', x, 'nrc-label')
+                self._add(out, 'h2', title[0])
+            else:
+                rest = copy.deepcopy(el)
+                etree.strip_elements(rest, 'figure', with_tail=False)
+                self._add(out, 'h2', _squash(' '.join(rest.itertext())))
+        elif 'dmt-quote' in css:
+            box = etree.SubElement(out, 'blockquote')
+            for x in _find(el, 'dmt-quote__text')[:1] or [el]:
+                self._add(box, 'p', x)
+            for x in _find(el, 'dmt-quote__attribution')[:1]:
+                self._add(box, 'p', '\u2014 ' + _squash(' '.join(x.itertext())), 'nrc-credit')
+        elif 'credit' in css or 'article__credits' in css:
+            self._add(out, 'p', el, 'nrc-credit')
+        elif 'caption' in css:
+            self._add(out, 'p', el, 'nrc-caption')
+        elif 'question' in css:
+            self._add(out, 'p', el, 'nrc-question')
+        elif tag == 'p':
+            for img in el.iter('img'):
+                self._figure(img, out, page_url)
+            self._add(out, 'p', el)
+        elif tag in ('h1', 'h2'):
+            self._add(out, 'h2', el)
+        elif tag in ('h3', 'h4', 'h5', 'h6'):
+            self._add(out, 'h3', el)
+        elif tag == 'dt':
+            self._add(out, 'p', el, 'nrc-dt')
+        elif tag in ('ul', 'ol'):
+            box = etree.SubElement(out, tag)
+            for li in el.findall('li'):
+                self._add(box, 'li', li)
+        elif tag == 'table':
+            box = etree.SubElement(out, 'table')
+            for tr in el.iter('tr'):
+                row = etree.SubElement(box, 'tr')
+                for cell in tr:
+                    if cell.tag in ('td', 'th'):
+                        row.append(self._inline(cell.tag, cell))
+            self._count(out, 'text')
+        elif tag == 'hr':
+            etree.SubElement(out, 'hr')
+        elif not any(d is not el and d.tag in _BLOCKS for d in el.iter()):
+            self._add(out, 'p', el)
+        elif tag == 'aside':
+            box = etree.SubElement(out, 'div')
+            box.set('class', 'nrc-box')
+            self._walk(el, box, page_url)
+        else:
+            self._walk(el, out, page_url)
+
+    def _render(self, raw_html, url):
+        '''Clean article page, or None if the page has no article.'''
+        root = lxml_html.fromstring(raw_html)
+        article = _find(root, 'vorm__article')
+        if not article:
+            return None
+        article = article[0]
+        body = lxml_html.Element('div')
+        title = 'NRC'
+        for h1 in article.xpath('.//header//h1')[:1]:
+            title = _squash(h1.text_content()) or title
+            body.append(self._inline('h1', h1))
+        for x in _find(article, 'dmt-headline__vlag-type')[:1]:
+            self._add(body, 'p', x, 'nrc-label')
+        for x in (_find(article, 'dmt-header__abstract') + _find(article, 'dmt-newsletter-header__intro'))[:1]:
+            for p in x.xpath('.//p') or [x]:
+                self._add(body, 'p', p, 'nrc-intro')
+        body.attrib.pop('text', None)       # only count the article itself
+        for x in _find(article, 'dmt-header__image')[:1]:
+            self._walk(x, body, url)
+        for x in _find(article, 'vorm__article-content')[:1]:
+            self._walk(x, body, url)
+        if not body.get('text') and not body.get('images'):
+            self.abort_article('Only on the website (puzzle): %s' % url)
+        for box in body.xpath('.//blockquote[not(*)]|.//ul[not(*)]|.//ol[not(*)]|.//div[not(*)]'):
+            box.drop_tree()
+        body.attrib.clear()
+        # calibre drops the language of <html>; the reader needs it to hyphenate
+        body.set('lang', 'nl')
+        doc = lxml_html.fromstring(
+            '<html><head><meta charset="utf-8"/><title></title></head><body></body></html>')
+        doc.find('.//title').text = title
+        doc.find('.//body').append(body)
+        return lxml_html.tostring(doc, encoding='unicode')
+
     def preprocess_raw_html(self, raw_html, url):
-        # Move the article header into the article text block, so that
-        # auto_cleanup sees it as part of the article.
-        try:
-            root = lxml_html.fromstring(raw_html)
-            header = root.xpath('//article//header[%s]' % _cls('vorm__article-header'))
-            content = root.xpath('//div[%s]' % _cls('vorm__article-content'))
-            if header and content:
-                content[0].insert(0, header[0])
-                return lxml_html.tostring(root, encoding='unicode')
-        except Exception:
-            self.log.exception('Could not move the article header for %s' % url)
-        return raw_html
+        out = self._render(raw_html, url)
+        if out is None:
+            self.log.warn('Unknown page layout, using automatic cleanup for %s' % url)
+            return self.extract_readable_article(raw_html, url)
+        return out
 
     @staticmethod
     def _jpeg(img, quality):
@@ -236,55 +443,9 @@ class NRC(BasicNewsRecipe):
 
 
     def preprocess_html(self, soup):
-        for img in soup.findAll('img'):
-            src = img.get('data-src-medium') or img.get('data-src')
-            if src:
-                img['src'] = src.split('|')[0]
-            src = img.get('src', '')
-            if src.startswith('//'):
-                img['src'] = 'https:' + src
-            elif src.startswith('/'):
-                img['src'] = 'https://www.nrc.nl' + src
         if self.browser.cookiejar:
             self.browser.cookiejar.clear()
         return soup
-
-    def postprocess_html(self, soup, first_fetch):
-        for p in soup.find_all('p'):
-            if not p.get_text(strip=True) and not p.find('img'):
-                p.decompose()
-
-        h1 = soup.find('h1')
-        if h1 is not None:
-            ps = h1.find_all_next('p', limit=3)
-            if len(ps) == 3:
-                label, extra, intro = ps
-                lt = label.get_text(' ', strip=True)
-                if len(lt) <= 25 and extra.get_text(' ', strip=True).startswith(lt):
-                    extra.decompose()
-                    label['class'] = 'nrc-label'
-                    intro['class'] = 'nrc-intro'
-
-        for p in soup.find_all('p'):
-            if not p.find('img'):
-                continue
-            p['class'] = 'nrc-img'
-            cap = p.find_next('p')
-            if cap is None or cap.find('img') or cap.get('class'):
-                continue
-            ct = cap.get_text(' ', strip=True)
-            if len(ct) > 300:
-                continue
-            if _CREDIT_RE.match(ct):
-                cap['class'] = 'nrc-credit'
-                continue
-            cap['class'] = 'nrc-caption'
-            cred = cap.find_next('p')
-            if cred is not None and len(cred.get_text(strip=True)) < 80 \
-                    and _CREDIT_RE.match(cred.get_text(' ', strip=True)):
-                cred['class'] = 'nrc-credit'
-        return soup
-
 
     def get_cover_url(self):
         return self.frontpage
