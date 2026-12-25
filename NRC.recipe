@@ -5,7 +5,7 @@ import json
 import os
 import re
 import io
-from PIL import Image, ImageEnhance
+from PIL import Image, ImageEnhance, ImageFilter, ImageStat
 from contextlib import closing
 from urllib.parse import urljoin
 
@@ -82,6 +82,11 @@ class NRC(BasicNewsRecipe):
     scale_news_images = None
 
     screen_size = (1264, 1680)  # Kobo Libra Colour, portrait (px)
+    # Colours, tuned on a Kobo Libra Colour (Kaleido 3) with test charts: the screen shows all greys,
+    # but above about half saturation a colour does not get any stronger.
+    colour_boost = 1.4          # for dull colours; fades to 1.0 (unchanged) at colour_limit
+    colour_limit = 150          # saturation (0-255) that the screen cannot exceed
+    dark_lift = 0.06            # makes dark photos a little lighter; 0 = off
     base_quality = 90           # quality of the scaled reference JPEG
     extra_compression = 4       # x times smaller than that reference
     min_quality = 35            # floor: no image gets worse than this
@@ -400,6 +405,16 @@ class NRC(BasicNewsRecipe):
             return self.extract_readable_article(raw_html, url)
         return out
 
+    def _kobo_colours(self, img):
+        limit = self.colour_limit
+        dull = img.convert('HSV').getchannel('S').point(lambda s: max(0, 255 - s * 255 // limit))
+        light = ImageStat.Stat(img.convert('L')).mean[0]
+        img = Image.composite(ImageEnhance.Color(img).enhance(self.colour_boost), img, dull)
+        gamma = 1 - self.dark_lift * max(0, min(1, (170 - light) / 90))
+        img = img.point([round(255 * (i / 255) ** gamma) for i in range(256)] * 3)
+        img = ImageEnhance.Contrast(img).enhance(1.05)
+        return img.filter(ImageFilter.UnsharpMask(1.2, 25, 2))
+
     @staticmethod
     def _jpeg(img, quality):
         buf = io.BytesIO()
@@ -421,8 +436,7 @@ class NRC(BasicNewsRecipe):
             # 1. Scale down to the screen (never up)
             img.thumbnail(self.screen_size, Image.LANCZOS)
             if img.mode == 'RGB':
-                img = ImageEnhance.Color(img).enhance(1.15)
-                img = ImageEnhance.Contrast(img).enhance(1.05)
+                img = self._kobo_colours(img)
 
 
             # 2. Reference size, then find the highest quality that is
